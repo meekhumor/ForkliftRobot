@@ -21,10 +21,10 @@ class CmdVelToESP32(Node):
         self.declare_parameter('esp32_ip', '10.59.210.232')
         self.declare_parameter('esp32_port', 80)
         self.declare_parameter('wheel_separation', 0.20)  # track width in meters
-        self.declare_parameter('max_linear_speed', 0.30)  # m/s
-        self.declare_parameter('max_angular_speed', 1.00) # rad/s
+        self.declare_parameter('max_linear_speed', 0.20)  # m/s
+        self.declare_parameter('max_angular_speed', 0.80) # rad/s
         self.declare_parameter('min_pwm', 40)             # deadband threshold
-        self.declare_parameter('max_pwm', 255)            # max motor pwm
+        self.declare_parameter('max_pwm', 110)            # capped motor pwm for safe navigation speed
         self.declare_parameter('rate_hz', 20.0)
         self.declare_parameter('timeout_sec', 0.40)       # failsafe timeout
 

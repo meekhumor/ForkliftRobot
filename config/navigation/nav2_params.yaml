@@ -103,10 +103,10 @@ controller_server:
       vx_std: 0.2
       vy_std: 0.2
       wz_std: 0.4
-      vx_max: 0.15
+      vx_max: 0.10
       vx_min: 0.0
       vy_max: 0.0
-      wz_max: 0.30
+      wz_max: 0.25
       iteration_count: 1
       prune_distance: 1.7
       transform_tolerance: 0.1
@@ -352,10 +352,10 @@ velocity_smoother:
     stamp_smoothed_velocity_with_smoothing_time: False
     scale_velocities: False
     feedback: "OPEN_LOOP"
-    max_velocity: [0.15, 0.0, 0.30]
-    min_velocity: [0.0, 0.0, -0.30]
-    max_accel: [1.5, 0.0, 1.5]
-    max_decel: [-1.5, 0.0, -1.5]
+    max_velocity: [0.10, 0.0, 0.25]
+    min_velocity: [0.0, 0.0, -0.25]
+    max_accel: [0.8, 0.0, 1.0]
+    max_decel: [-0.8, 0.0, -1.0]
     odom_topic: "/odom_rf2o"
     odom_duration: 0.1
     deadband_velocity: [0.0, 0.0, 0.0]

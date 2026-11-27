@@ -504,7 +504,7 @@
 
                 ctx.save();
                 ctx.translate(rx, ry);
-                ctx.rotate(-yaw); // Invert yaw because canvas Y is top-down
+                ctx.rotate(-yaw + Math.PI); // Aligns the visual forks with the actual forward driving direction
 
                 // Robot body (green chassis)
                 ctx.fillStyle = "#10b981";
