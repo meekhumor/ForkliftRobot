@@ -44,7 +44,8 @@ COMMANDS = {
     "transform": (
         f"source {ROS_SETUP} && "
         "exec ros2 run tf2_ros static_transform_publisher "
-        "0 0 0 0 0 0 base_link laser"
+        "--x 0 --y 0 --z 0 --yaw 3.14159265 --pitch 0 --roll 0 "
+        "--frame-id base_link --child-frame-id laser"
     ),
     "odometry": (
         f"source {ROS_SETUP} && source {WS_SETUP} && "

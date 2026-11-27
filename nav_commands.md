@@ -5,7 +5,7 @@ Terminal 1
 
 
 source /opt/ros/jazzy/setup.bash
-ros2 run tf2_ros static_transform_publisher 0 0 0 0 0 0 base_link laser
+ros2 run tf2_ros static_transform_publisher --x 0 --y 0 --z 0 --yaw 3.14159265 --pitch 0 --roll 0 --frame-id base_link --child-frame-id laser
 Terminal 2 
 
 
