@@ -19,6 +19,11 @@ try:
 except ImportError:
     cv2 = None
 
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
 PROJECT = Path.home() / "Desktop" / "ForkliftRobot"
 LOG_DIR = PROJECT / "logs"
 MAP_DIR = PROJECT / "maps"
@@ -689,6 +694,149 @@ def api_initialpose():
         return jsonify(success=False, error=str(exc)), 500
 
 
+# ---------------- ArUco Marker Detection ----------------
+
+class ArucoMarkerDetector:
+    """Detects ArUco markers and estimates their 3D position using the stereo calibration.
+
+    Detection runs on the raw (un-flipped) frame so the calibration intrinsics apply
+    directly; overlays are drawn afterwards on the flipped frame shown to the user.
+    """
+
+    DICT_NAME = os.environ.get("ARUCO_DICT", "DICT_4X4_50")
+    MARKER_SIZE_M = float(os.environ.get("ARUCO_MARKER_CM", 10.0)) / 100.0
+    CALIB_FILE = PROJECT / "camera" / "calibration" / "stereo_params.npz"
+
+    def __init__(self):
+        self.available = False
+        self.error = None
+        self.calibrated_sensors = []
+        self._detector = None
+        self._dict = None
+        self._params = None
+        self._calib = {}          # sensor_id -> (K, D, calib_width)
+        self._intrinsics_cache = {}
+
+        if cv2 is None or np is None or not hasattr(cv2, "aruco"):
+            self.error = "cv2.aruco not available (install opencv-contrib / python3-opencv)"
+            return
+        aruco = cv2.aruco
+        try:
+            dict_id = getattr(aruco, self.DICT_NAME)
+            if hasattr(aruco, "ArucoDetector"):  # OpenCV >= 4.7
+                self._dict = aruco.getPredefinedDictionary(dict_id)
+                self._detector = aruco.ArucoDetector(self._dict, aruco.DetectorParameters())
+            else:  # older OpenCV API
+                self._dict = aruco.Dictionary_get(dict_id)
+                self._params = aruco.DetectorParameters_create()
+            self.available = True
+        except Exception as exc:
+            self.error = f"ArUco init failed: {exc}"
+            return
+
+        half = self.MARKER_SIZE_M / 2.0
+        # Corner order required by SOLVEPNP_IPPE_SQUARE (matches ArUco corner order)
+        self._obj_points = np.array(
+            [[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]],
+            dtype=np.float64,
+        )
+        self._load_calibration()
+
+    def _load_calibration(self):
+        if not self.CALIB_FILE.exists():
+            return
+        try:
+            data = np.load(self.CALIB_FILE)
+            calib_w = float(data["image_size"][0])
+            # Sensor 0 = left camera (K1/D1), sensor 1 = right camera (K2/D2)
+            self._calib[0] = (data["K1"].astype(np.float64), data["D1"].astype(np.float64), calib_w)
+            self._calib[1] = (data["K2"].astype(np.float64), data["D2"].astype(np.float64), calib_w)
+            self.calibrated_sensors = [0, 1]
+        except Exception as exc:
+            print(f"ArUco: could not load calibration ({exc}); using approximate intrinsics.")
+
+    def _intrinsics(self, sensor_id: int, width: int, height: int):
+        key = (sensor_id, width, height)
+        if key not in self._intrinsics_cache:
+            if sensor_id in self._calib:
+                K, D, calib_w = self._calib[sensor_id]
+                scale = width / calib_w
+                K = K.copy()
+                K[0, 0] *= scale
+                K[1, 1] *= scale
+                K[0, 2] *= scale
+                K[1, 2] *= scale
+            else:
+                # IMX219 ~62 deg horizontal FOV -> fx ~= 0.83 * width
+                f = 0.83 * width
+                K = np.array([[f, 0, width / 2.0], [0, f, height / 2.0], [0, 0, 1]], dtype=np.float64)
+                D = np.zeros(5, dtype=np.float64)
+            self._intrinsics_cache[key] = (K, D)
+        return self._intrinsics_cache[key]
+
+    def detect(self, frame, sensor_id: int, flip_mode: str):
+        """Detect markers on the raw frame. Returns a list of detection dicts."""
+        if not self.available:
+            return []
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        if self._detector is not None:
+            corners, ids, _ = self._detector.detectMarkers(gray)
+        else:
+            corners, ids, _ = cv2.aruco.detectMarkers(gray, self._dict, parameters=self._params)
+        if ids is None or len(ids) == 0:
+            return []
+
+        h, w = frame.shape[:2]
+        K, D = self._intrinsics(sensor_id, w, h)
+        # Camera mounted upside down / mirrored: flip lateral sign so +x = right in the displayed view
+        x_sign = -1.0 if flip_mode in ("180", "hflip") else 1.0
+
+        detections = []
+        for marker_corners, marker_id in zip(corners, ids.flatten()):
+            pts = marker_corners.reshape(4, 2).astype(np.float64)
+            entry = {"id": int(marker_id), "corners": pts}
+            ok, _rvec, tvec = cv2.solvePnP(self._obj_points, pts, K, D, flags=cv2.SOLVEPNP_IPPE_SQUARE)
+            if ok:
+                tx, ty, tz = (float(v) for v in tvec.flatten())
+                lateral = x_sign * tx
+                entry.update({
+                    "distance_cm": round(math.sqrt(tx * tx + ty * ty + tz * tz) * 100.0, 1),
+                    "forward_cm": round(tz * 100.0, 1),
+                    "lateral_cm": round(lateral * 100.0, 1),
+                    "bearing_deg": round(math.degrees(math.atan2(lateral, tz)), 1),
+                })
+            else:
+                entry.update({"distance_cm": None, "forward_cm": None, "lateral_cm": None, "bearing_deg": None})
+            detections.append(entry)
+        detections.sort(key=lambda d: d["distance_cm"] if d["distance_cm"] is not None else 1e9)
+        return detections
+
+    @staticmethod
+    def draw(frame, detections, flip_mode: str):
+        """Draw marker outlines/labels on the already-flipped frame."""
+        h, w = frame.shape[:2]
+        for det in detections:
+            pts = det["corners"].copy()
+            if flip_mode == "180":
+                pts[:, 0] = (w - 1) - pts[:, 0]
+                pts[:, 1] = (h - 1) - pts[:, 1]
+            elif flip_mode == "hflip":
+                pts[:, 0] = (w - 1) - pts[:, 0]
+            elif flip_mode == "vflip":
+                pts[:, 1] = (h - 1) - pts[:, 1]
+            poly = pts.astype(np.int32).reshape(-1, 1, 2)
+            cv2.polylines(frame, [poly], True, (0, 255, 120), 2)
+            cv2.circle(frame, tuple(int(v) for v in pts[0]), 4, (0, 0, 255), -1)
+
+            label = f"ID {det['id']}"
+            if det.get("distance_cm") is not None:
+                label += f" | {det['distance_cm']:.0f} cm"
+            x = int(max(5, min(pts[:, 0].min(), w - 150)))
+            y = int(max(18, pts[:, 1].min() - 8))
+            cv2.putText(frame, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 4, cv2.LINE_AA)
+            cv2.putText(frame, label, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 120), 2, cv2.LINE_AA)
+
+
 # ---------------- CSI Camera MJPEG Streaming ----------------
 
 class CSICameraManager:
@@ -710,6 +858,10 @@ class CSICameraManager:
         self.active_clients = 0
         self.fps = 0.0
         self.error = None
+        self.aruco = ArucoMarkerDetector()
+        self.aruco_enabled = os.environ.get("ARUCO_ENABLED", "1") != "0"
+        self.aruco_error = None
+        self.detections = []
 
     @staticmethod
     def _csi_pipeline(sensor_id: int) -> str:
@@ -771,6 +923,7 @@ class CSICameraManager:
             self.cap = None
         self.latest_jpeg = None
         self.fps = 0.0
+        self.detections = []
         self.frame_cond.notify_all()
 
     def stop(self):
@@ -781,6 +934,12 @@ class CSICameraManager:
         if mode in ("180", "hflip", "vflip", "none"):
             with self.lock:
                 self.flip_mode = mode
+
+    def set_aruco_enabled(self, enabled: bool):
+        with self.lock:
+            self.aruco_enabled = bool(enabled)
+            if not self.aruco_enabled:
+                self.detections = []
 
     def _capture_loop(self):
         cap = self._open_capture(self.sensor_id)
@@ -805,6 +964,8 @@ class CSICameraManager:
                     self._stop_locked()
                     break
                 flip_mode = self.flip_mode
+                aruco_enabled = self.aruco_enabled
+                sensor_id = self.sensor_id
 
             ret, frame = cap.read()
             if not ret or frame is None:
@@ -812,6 +973,24 @@ class CSICameraManager:
                     self.error = f"Lost frames from CSI sensor {self.sensor_id}"
                 time.sleep(0.05)
                 continue
+
+            # Resize if fallback V4L2 returned a larger frame
+            h, w = frame.shape[:2]
+            if w > 640:
+                new_h = int(h * (640.0 / w))
+                frame = cv2.resize(frame, (640, new_h), interpolation=cv2.INTER_AREA)
+
+            # ArUco detection on the raw (un-flipped) frame so calibration applies.
+            # Never let a detection error take down the video stream.
+            detections = []
+            if aruco_enabled:
+                try:
+                    detections = self.aruco.detect(frame, sensor_id, flip_mode)
+                    aruco_error = None
+                except Exception as exc:
+                    aruco_error = f"ArUco detection error: {exc}"
+            else:
+                aruco_error = None
 
             # Apply orientation correction for upside-down / mirrored mount
             if flip_mode == "180":
@@ -821,11 +1000,11 @@ class CSICameraManager:
             elif flip_mode == "vflip":
                 frame = cv2.flip(frame, 0)
 
-            # Resize if fallback V4L2 returned a larger frame
-            h, w = frame.shape[:2]
-            if w > 640:
-                new_h = int(h * (640.0 / w))
-                frame = cv2.resize(frame, (640, new_h), interpolation=cv2.INTER_AREA)
+            if detections:
+                try:
+                    self.aruco.draw(frame, detections, flip_mode)
+                except Exception as exc:
+                    aruco_error = f"ArUco overlay error: {exc}"
 
             ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
             if ok:
@@ -838,6 +1017,10 @@ class CSICameraManager:
                         fps_count = 0
                         fps_start = now
                     self.latest_jpeg = buf.tobytes()
+                    self.detections = [
+                        {k: v for k, v in d.items() if k != "corners"} for d in detections
+                    ]
+                    self.aruco_error = aruco_error
                     self.frame_seq += 1
                     self.last_frame_time = now
                     self.error = None
@@ -858,6 +1041,13 @@ class CSICameraManager:
                 "fps": self.fps,
                 "clients": self.active_clients,
                 "error": self.error,
+                "aruco_available": self.aruco.available,
+                "aruco_enabled": self.aruco_enabled,
+                "aruco_dict": self.aruco.DICT_NAME,
+                "aruco_marker_cm": round(self.aruco.MARKER_SIZE_M * 100.0, 1),
+                "aruco_calibrated": self.sensor_id in self.aruco.calibrated_sensors,
+                "aruco_error": self.aruco_error or self.aruco.error,
+                "detections": list(self.detections),
             }
 
 
@@ -959,6 +1149,9 @@ def api_camera_select():
 
     if "flip" in data:
         csi_camera.set_flip_mode(str(data["flip"]))
+
+    if "aruco" in data:
+        csi_camera.set_aruco_enabled(bool(data["aruco"]))
 
     if "sensor" in data:
         sensor = int(data["sensor"])

@@ -732,6 +732,12 @@
     const camFlipHBtn = document.getElementById("camFlipHBtn");
     const camFlipNoneBtn = document.getElementById("camFlipNoneBtn");
     const camReconnectBtn = document.getElementById("camReconnectBtn");
+    const camArucoBtn = document.getElementById("camArucoBtn");
+    const markerIdEl = document.getElementById("markerId");
+    const markerDistanceEl = document.getElementById("markerDistance");
+    const detectionStatusEl = document.getElementById("detectionStatus");
+    const boxTableBody = document.getElementById("boxTable");
+    let currentArucoEnabled = true;
     let currentCamSensor = 0;
     let currentCamFlip = "180";
     let camRetryTimer = null;
@@ -756,6 +762,104 @@
             btn.style.background = active ? "#059669" : "#1e293b";
             btn.style.color = active ? "white" : "#94a3b8";
         });
+    }
+
+    function updateArucoButton() {
+        if (!camArucoBtn) return;
+        camArucoBtn.textContent = currentArucoEnabled ? "ArUco: ON" : "ArUco: OFF";
+        camArucoBtn.style.background = currentArucoEnabled ? "#059669" : "#1e293b";
+        camArucoBtn.style.color = currentArucoEnabled ? "white" : "#94a3b8";
+    }
+
+    async function toggleAruco() {
+        currentArucoEnabled = !currentArucoEnabled;
+        updateArucoButton();
+        try {
+            await fetch("/api/camera/select", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ aruco: currentArucoEnabled }),
+            });
+        } catch (_) {}
+    }
+
+    function fmtCm(v) {
+        return typeof v === "number" ? `${v.toFixed(1)} cm` : "--";
+    }
+
+    function setBoxTableEmpty(msg) {
+        if (!boxTableBody) return;
+        boxTableBody.innerHTML = "";
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.className = "empty";
+        td.textContent = msg;
+        tr.appendChild(td);
+        boxTableBody.appendChild(tr);
+    }
+
+    function updateArucoUI(st) {
+        if (typeof st.aruco_enabled === "boolean" && st.aruco_enabled !== currentArucoEnabled) {
+            currentArucoEnabled = st.aruco_enabled;
+            updateArucoButton();
+        }
+        const detections = Array.isArray(st.detections) ? st.detections : [];
+
+        if (detections.length > 0) {
+            const nearest = detections[0]; // server sorts nearest first
+            if (markerIdEl) markerIdEl.textContent = detections.map(d => `#${d.id}`).join(", ");
+            if (markerDistanceEl) markerDistanceEl.textContent = fmtCm(nearest.distance_cm);
+            if (detectionStatusEl) {
+                detectionStatusEl.textContent = `${detections.length} Detected`;
+                detectionStatusEl.style.color = "#34d399";
+            }
+            if (boxTableBody) {
+                boxTableBody.innerHTML = "";
+                detections.forEach(d => {
+                    const tr = document.createElement("tr");
+                    let offset = "--";
+                    if (typeof d.lateral_cm === "number") {
+                        const side = d.lateral_cm >= 0 ? "R" : "L";
+                        offset = `${Math.abs(d.lateral_cm).toFixed(1)} cm ${side} (${d.bearing_deg}°)`;
+                    }
+                    [`#${d.id}`, fmtCm(d.distance_cm), offset, "Detected"].forEach((text, i) => {
+                        const td = document.createElement("td");
+                        if (i === 0) {
+                            const b = document.createElement("strong");
+                            b.textContent = text;
+                            td.appendChild(b);
+                        } else if (i === 3) {
+                            const span = document.createElement("span");
+                            span.style.color = "#34d399";
+                            span.style.fontWeight = "600";
+                            span.textContent = text;
+                            td.appendChild(span);
+                        } else {
+                            td.textContent = text;
+                        }
+                        tr.appendChild(td);
+                    });
+                    boxTableBody.appendChild(tr);
+                });
+            }
+            return;
+        }
+
+        if (markerIdEl) markerIdEl.textContent = "--";
+        if (markerDistanceEl) markerDistanceEl.textContent = "-- cm";
+        let status = "Waiting";
+        if (st.aruco_available === false) status = "Unavailable";
+        else if (!currentArucoEnabled) status = "Paused";
+        else if (st.streaming) status = "Scanning...";
+        if (detectionStatusEl) {
+            detectionStatusEl.textContent = status;
+            detectionStatusEl.style.color = status === "Unavailable" ? "#f87171" : "";
+            detectionStatusEl.title = st.aruco_error || "";
+        }
+        setBoxTableEmpty(st.aruco_available === false
+            ? (st.aruco_error || "ArUco not available on server")
+            : "No boxes detected");
     }
 
     async function setCameraFlip(mode) {
@@ -836,6 +940,7 @@
         camFlipHBtn?.addEventListener("click", () => setCameraFlip("hflip"));
         camFlipNoneBtn?.addEventListener("click", () => setCameraFlip("none"));
         camReconnectBtn?.addEventListener("click", () => startCameraStream(currentCamSensor));
+        camArucoBtn?.addEventListener("click", toggleAruco);
 
         setInterval(async () => {
             try {
@@ -846,10 +951,15 @@
                     cameraStatusTag.style.background = "#064e3b";
                     cameraStatusTag.style.color = "#6ee7b7";
                 }
+                updateArucoUI(st);
             } catch (_) {}
-        }, 2000);
+        }, 1000);
 
-        startCameraStream(0);
+        // Start on the server's configured sensor (CSI_SENSOR_ID env var, default 0)
+        fetch("/api/camera/status")
+            .then(r => r.json())
+            .then(st => startCameraStream(st.sensor_id === 1 ? 1 : 0))
+            .catch(() => startCameraStream(0));
     }
 
     // ---------------------------------------------------------------------------
