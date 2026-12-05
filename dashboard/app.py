@@ -768,10 +768,10 @@ class CSICameraManager:
             f"nvarguscamerasrc sensor-id={sensor_id} ! "
             "video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1 ! "
             "nvvidconv ! "
-            "video/x-raw,width=640,height=360,format=BGRx ! "
+            "video/x-raw,format=BGRx ! "
             "videoconvert ! "
             "video/x-raw,format=BGR ! "
-            "appsink max-buffers=1 drop=true sync=false"
+            "appsink drop=true max-buffers=1 sync=false"
         )
 
     def _open_capture(self, sensor_id: int):
@@ -781,24 +781,33 @@ class CSICameraManager:
             return None
 
         self._log("INFO", f"Opening CSI sensor {sensor_id} via GStreamer (nvarguscamerasrc, flip={self.flip_mode})...")
-        # 1. Try Jetson GStreamer CSI pipeline
+        # 1. Try Jetson GStreamer CSI pipeline (matches camera_test.py / aruco_test.py)
         cap = cv2.VideoCapture(self._csi_pipeline(sensor_id), cv2.CAP_GSTREAMER)
         if cap.isOpened():
-            self.error = None
-            self._log("INFO", f"CSI sensor {sensor_id} opened successfully via GStreamer.")
-            return cap
+            ret, test_frame = cap.read()
+            if ret and test_frame is not None:
+                self.error = None
+                self._log("INFO", f"CSI sensor {sensor_id} opened successfully via GStreamer ({test_frame.shape[1]}x{test_frame.shape[0]}).")
+                return cap
+            self._log("WARN", f"GStreamer opened sensor {sensor_id} but initial frame read failed.")
         cap.release()
 
-        # 2. Fallback to standard V4L2 device index
+        # 2. Fallback to standard V4L2 only if it actually produces a valid frame
         self._log("WARN", f"GStreamer pipeline failed for sensor {sensor_id}, trying V4L2 fallback...")
         cap = cv2.VideoCapture(sensor_id)
         if cap.isOpened():
-            self.error = None
-            self._log("INFO", f"Camera sensor {sensor_id} opened via V4L2 fallback.")
-            return cap
+            ret, test_frame = cap.read()
+            if ret and test_frame is not None:
+                self.error = None
+                self._log("INFO", f"Camera sensor {sensor_id} opened via V4L2 fallback.")
+                return cap
+            self._log("WARN", f"V4L2 sensor {sensor_id} opened (likely raw Bayer), but frame read failed.")
         cap.release()
 
-        self.error = f"Could not open CSI sensor {sensor_id} (check ribbon cable / nvargus-daemon)"
+        self.error = (
+            f"Could not read frames from CSI sensor {sensor_id}. "
+            "Try: sudo systemctl restart nvargus-daemon"
+        )
         self._log("ERROR", self.error)
         return None
 
@@ -918,6 +927,8 @@ class CSICameraManager:
         fps_count = 0
         fps_start = time.time()
         self._last_periodic_log = time.time()
+        consecutive_failures = 0
+        last_warn_log = 0.0
 
         while True:
             with self.lock:
@@ -933,11 +944,21 @@ class CSICameraManager:
 
             ret, frame = cap.read()
             if not ret or frame is None:
+                consecutive_failures += 1
+                now = time.time()
                 with self.lock:
                     self.error = f"Lost frames from CSI sensor {self.sensor_id}"
-                self._log("WARN", f"Frame read failed on CSI sensor {self.sensor_id}.")
+                if (now - last_warn_log) >= 2.0:
+                    last_warn_log = now
+                    self._log("WARN", f"Frame read failed on CSI sensor {self.sensor_id} (x{consecutive_failures}).")
+                if consecutive_failures >= 20:
+                    self._log("ERROR", f"Stopping CSI sensor {self.sensor_id} after 20 consecutive failed reads.")
+                    with self.lock:
+                        self._stop_locked()
+                    break
                 time.sleep(0.05)
                 continue
+            consecutive_failures = 0
 
             # Apply orientation correction for upside-down / mirrored mount
             if flip_mode == "180":
