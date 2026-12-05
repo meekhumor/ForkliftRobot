@@ -696,14 +696,19 @@ class CSICameraManager:
 
     def __init__(self):
         self.lock = threading.Lock()
+        self.frame_cond = threading.Condition(self.lock)
         self.sensor_id = int(os.environ.get("CSI_SENSOR_ID", 0))
+        # Default "180" because camera is mounted upside down; supports "180", "hflip", "vflip", "none"
+        self.flip_mode = os.environ.get("CSI_FLIP_MODE", "180")
         self.cap = None
         self.running = False
         self.thread = None
         self.latest_jpeg = None
+        self.frame_seq = 0
         self.last_frame_time = 0.0
         self.last_client_time = 0.0
         self.active_clients = 0
+        self.fps = 0.0
         self.error = None
 
     @staticmethod
@@ -712,10 +717,10 @@ class CSICameraManager:
             f"nvarguscamerasrc sensor-id={sensor_id} ! "
             "video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1 ! "
             "nvvidconv ! "
-            "video/x-raw,format=BGRx ! "
+            "video/x-raw,width=640,height=360,format=BGRx ! "
             "videoconvert ! "
             "video/x-raw,format=BGR ! "
-            "appsink drop=1"
+            "appsink max-buffers=1 drop=true sync=false"
         )
 
     def _open_capture(self, sensor_id: int):
@@ -765,20 +770,31 @@ class CSICameraManager:
                 pass
             self.cap = None
         self.latest_jpeg = None
+        self.fps = 0.0
+        self.frame_cond.notify_all()
 
     def stop(self):
         with self.lock:
             self._stop_locked()
+
+    def set_flip_mode(self, mode: str):
+        if mode in ("180", "hflip", "vflip", "none"):
+            with self.lock:
+                self.flip_mode = mode
 
     def _capture_loop(self):
         cap = self._open_capture(self.sensor_id)
         if cap is None:
             with self.lock:
                 self.running = False
+                self.frame_cond.notify_all()
             return
 
         with self.lock:
             self.cap = cap
+
+        fps_count = 0
+        fps_start = time.time()
 
         while True:
             with self.lock:
@@ -788,28 +804,44 @@ class CSICameraManager:
                 if self.active_clients <= 0 and (time.time() - self.last_client_time) > 5.0:
                     self._stop_locked()
                     break
+                flip_mode = self.flip_mode
 
             ret, frame = cap.read()
             if not ret or frame is None:
                 with self.lock:
                     self.error = f"Lost frames from CSI sensor {self.sensor_id}"
-                time.sleep(0.1)
+                time.sleep(0.05)
                 continue
 
-            # Resize for smooth low-latency Wi-Fi streaming
+            # Apply orientation correction for upside-down / mirrored mount
+            if flip_mode == "180":
+                frame = cv2.rotate(frame, cv2.ROTATE_180)
+            elif flip_mode == "hflip":
+                frame = cv2.flip(frame, 1)
+            elif flip_mode == "vflip":
+                frame = cv2.flip(frame, 0)
+
+            # Resize if fallback V4L2 returned a larger frame
             h, w = frame.shape[:2]
-            if w > 800:
-                new_h = int(h * (800.0 / w))
-                frame = cv2.resize(frame, (800, new_h), interpolation=cv2.INTER_AREA)
+            if w > 640:
+                new_h = int(h * (640.0 / w))
+                frame = cv2.resize(frame, (640, new_h), interpolation=cv2.INTER_AREA)
 
             ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
             if ok:
+                now = time.time()
+                fps_count += 1
+                elapsed = now - fps_start
                 with self.lock:
+                    if elapsed >= 1.0:
+                        self.fps = round(fps_count / elapsed, 1)
+                        fps_count = 0
+                        fps_start = now
                     self.latest_jpeg = buf.tobytes()
-                    self.last_frame_time = time.time()
+                    self.frame_seq += 1
+                    self.last_frame_time = now
                     self.error = None
-
-            time.sleep(0.03)  # ~30 fps cap
+                    self.frame_cond.notify_all()
 
         try:
             cap.release()
@@ -822,6 +854,8 @@ class CSICameraManager:
                 "available": cv2 is not None,
                 "streaming": self.running and self.latest_jpeg is not None,
                 "sensor_id": self.sensor_id,
+                "flip_mode": self.flip_mode,
+                "fps": self.fps,
                 "clients": self.active_clients,
                 "error": self.error,
             }
@@ -838,46 +872,76 @@ def api_camera_stream():
 
     sensor_param = request.args.get("sensor")
     sensor_id = int(sensor_param) if sensor_param in ("0", "1") else None
+    flip_param = request.args.get("flip")
+    if flip_param in ("180", "hflip", "vflip", "none"):
+        csi_camera.set_flip_mode(flip_param)
+
     csi_camera.start(sensor_id=sensor_id)
 
     # Wait briefly for the first frame (or immediate error)
-    deadline = time.time() + 4.0
-    while time.time() < deadline:
-        with csi_camera.lock:
-            if csi_camera.latest_jpeg is not None:
-                break
+    deadline = time.time() + 5.0
+    with csi_camera.lock:
+        while csi_camera.latest_jpeg is None and time.time() < deadline:
             if not csi_camera.running and csi_camera.error:
                 return jsonify(success=False, error=csi_camera.error), 503
-        time.sleep(0.05)
+            csi_camera.frame_cond.wait(timeout=0.2)
+        if csi_camera.latest_jpeg is None and csi_camera.error:
+            return jsonify(success=False, error=csi_camera.error), 503
 
     def generate():
         with csi_camera.lock:
             csi_camera.active_clients += 1
             csi_camera.last_client_time = time.time()
-        last_sent_time = 0.0
+        last_seq = -1
         try:
             while True:
                 with csi_camera.lock:
                     if not csi_camera.running:
                         break
+                    if csi_camera.frame_seq == last_seq:
+                        csi_camera.frame_cond.wait(timeout=0.5)
+                    if not csi_camera.running:
+                        break
                     jpeg = csi_camera.latest_jpeg
-                    frame_time = csi_camera.last_frame_time
+                    seq = csi_camera.frame_seq
                     csi_camera.last_client_time = time.time()
 
-                if jpeg is not None and frame_time > last_sent_time:
-                    last_sent_time = frame_time
+                if jpeg is not None and seq != last_seq:
+                    last_seq = seq
                     yield (
                         b"--frame\r\n"
-                        b"Content-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                        b"Content-Type: image/jpeg\r\n"
+                        + f"Content-Length: {len(jpeg)}\r\n\r\n".encode("ascii")
+                        + jpeg
+                        + b"\r\n"
                     )
-                else:
-                    time.sleep(0.03)
         finally:
             with csi_camera.lock:
                 csi_camera.active_clients = max(0, csi_camera.active_clients - 1)
                 csi_camera.last_client_time = time.time()
 
-    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    resp = Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
+
+
+@app.route("/api/camera/frame.jpg")
+def api_camera_frame():
+    """Single latest JPEG frame (fallback / snapshot)."""
+    if cv2 is None:
+        return jsonify(success=False, error="OpenCV (cv2) not installed"), 503
+    csi_camera.start()
+    with csi_camera.lock:
+        csi_camera.last_client_time = time.time()
+        jpeg = csi_camera.latest_jpeg
+    if jpeg is None:
+        return jsonify(success=False, error=csi_camera.error or "No frame yet"), 503
+    resp = Response(jpeg, mimetype="image/jpeg")
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    return resp
 
 
 @app.route("/api/camera/status", methods=["GET"])
@@ -893,13 +957,18 @@ def api_camera_select():
         csi_camera.stop()
         return jsonify(success=True, message="Camera stream stopped", **csi_camera.get_status())
 
-    sensor = int(data.get("sensor", csi_camera.sensor_id))
-    if sensor not in (0, 1):
-        return jsonify(success=False, error="sensor must be 0 or 1"), 400
-    csi_camera.stop()
-    time.sleep(0.2)
-    csi_camera.start(sensor_id=sensor)
-    return jsonify(success=True, message=f"Switched to CSI sensor {sensor}", **csi_camera.get_status())
+    if "flip" in data:
+        csi_camera.set_flip_mode(str(data["flip"]))
+
+    if "sensor" in data:
+        sensor = int(data["sensor"])
+        if sensor not in (0, 1):
+            return jsonify(success=False, error="sensor must be 0 or 1"), 400
+        csi_camera.stop()
+        time.sleep(0.2)
+        csi_camera.start(sensor_id=sensor)
+
+    return jsonify(success=True, **csi_camera.get_status())
 
 
 if __name__ == "__main__":

@@ -728,8 +728,12 @@
     const cameraPlaceholderMsg = document.getElementById("cameraPlaceholderMsg");
     const camSensor0Btn = document.getElementById("camSensor0Btn");
     const camSensor1Btn = document.getElementById("camSensor1Btn");
+    const camFlip180Btn = document.getElementById("camFlip180Btn");
+    const camFlipHBtn = document.getElementById("camFlipHBtn");
+    const camFlipNoneBtn = document.getElementById("camFlipNoneBtn");
     const camReconnectBtn = document.getElementById("camReconnectBtn");
     let currentCamSensor = 0;
+    let currentCamFlip = "180";
     let camRetryTimer = null;
 
     function updateCamButtons() {
@@ -741,6 +745,29 @@
             camSensor1Btn.style.background = currentCamSensor === 1 ? "#2563eb" : "#1e293b";
             camSensor1Btn.style.color = currentCamSensor === 1 ? "white" : "#94a3b8";
         }
+        const flipBtns = [
+            [camFlip180Btn, "180"],
+            [camFlipHBtn, "hflip"],
+            [camFlipNoneBtn, "none"],
+        ];
+        flipBtns.forEach(([btn, mode]) => {
+            if (!btn) return;
+            const active = currentCamFlip === mode;
+            btn.style.background = active ? "#059669" : "#1e293b";
+            btn.style.color = active ? "white" : "#94a3b8";
+        });
+    }
+
+    async function setCameraFlip(mode) {
+        currentCamFlip = mode;
+        updateCamButtons();
+        try {
+            await fetch("/api/camera/select", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ flip: mode }),
+            });
+        } catch (_) {}
     }
 
     function startCameraStream(sensor = currentCamSensor) {
@@ -762,7 +789,7 @@
             cameraPlaceholderMsg.textContent = `Connecting to CSI sensor ${sensor}...`;
         }
 
-        cameraFeed.src = `/api/camera/stream?sensor=${sensor}&t=${Date.now()}`;
+        cameraFeed.src = `/api/camera/stream?sensor=${sensor}&flip=${currentCamFlip}&t=${Date.now()}`;
     }
 
     if (cameraFeed) {
@@ -805,7 +832,22 @@
 
         camSensor0Btn?.addEventListener("click", () => startCameraStream(0));
         camSensor1Btn?.addEventListener("click", () => startCameraStream(1));
+        camFlip180Btn?.addEventListener("click", () => setCameraFlip("180"));
+        camFlipHBtn?.addEventListener("click", () => setCameraFlip("hflip"));
+        camFlipNoneBtn?.addEventListener("click", () => setCameraFlip("none"));
         camReconnectBtn?.addEventListener("click", () => startCameraStream(currentCamSensor));
+
+        setInterval(async () => {
+            try {
+                const resp = await fetch("/api/camera/status");
+                const st = await resp.json();
+                if (st.streaming && cameraStatusTag) {
+                    cameraStatusTag.textContent = `LIVE · CAM ${st.sensor_id} · ${st.fps} FPS`;
+                    cameraStatusTag.style.background = "#064e3b";
+                    cameraStatusTag.style.color = "#6ee7b7";
+                }
+            } catch (_) {}
+        }, 2000);
 
         startCameraStream(0);
     }
