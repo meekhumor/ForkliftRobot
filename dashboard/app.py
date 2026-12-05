@@ -705,6 +705,8 @@ class ArucoMarkerDetector:
 
     DICT_NAME = os.environ.get("ARUCO_DICT", "DICT_4X4_50")
     MARKER_SIZE_M = float(os.environ.get("ARUCO_MARKER_CM", 10.0)) / 100.0
+    # Saved by the dashboard's distance calibration; overrides ARUCO_MARKER_CM
+    SETTINGS_FILE = PROJECT / "config" / "aruco.json"
     CALIB_FILE = PROJECT / "camera" / "calibration" / "stereo_params.npz"
 
     def __init__(self):
@@ -734,13 +736,35 @@ class ArucoMarkerDetector:
             self.error = f"ArUco init failed: {exc}"
             return
 
-        half = self.MARKER_SIZE_M / 2.0
-        # Corner order required by SOLVEPNP_IPPE_SQUARE (matches ArUco corner order)
+        self._load_settings()
+        self.set_marker_size_cm(self.MARKER_SIZE_M * 100.0, save=False)
+        self._load_calibration()
+
+    def _load_settings(self):
+        try:
+            if self.SETTINGS_FILE.exists():
+                cm = float(json.loads(self.SETTINGS_FILE.read_text()).get("marker_cm", 0))
+                if 0.5 <= cm <= 200:
+                    self.MARKER_SIZE_M = cm / 100.0
+        except Exception as exc:
+            print(f"ArUco: could not read {self.SETTINGS_FILE} ({exc})")
+
+    def set_marker_size_cm(self, cm: float, save: bool = True):
+        """Set the physical side length of the marker's black square (cm)."""
+        cm = float(cm)
+        if not (0.5 <= cm <= 200):
+            raise ValueError("marker size must be between 0.5 and 200 cm")
+        half = cm / 200.0
+        # Corner order required by SOLVEPNP_IPPE_SQUARE (matches ArUco corner order).
+        # Assigned as a new array so the capture thread never sees a half-updated value.
         self._obj_points = np.array(
             [[-half, half, 0], [half, half, 0], [half, -half, 0], [-half, -half, 0]],
             dtype=np.float64,
         )
-        self._load_calibration()
+        self.MARKER_SIZE_M = cm / 100.0
+        if save:
+            self.SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+            self.SETTINGS_FILE.write_text(json.dumps({"marker_cm": round(cm, 3)}, indent=2))
 
     def _load_calibration(self):
         if not self.CALIB_FILE.exists():
@@ -1044,7 +1068,7 @@ class CSICameraManager:
                 "aruco_available": self.aruco.available,
                 "aruco_enabled": self.aruco_enabled,
                 "aruco_dict": self.aruco.DICT_NAME,
-                "aruco_marker_cm": round(self.aruco.MARKER_SIZE_M * 100.0, 1),
+                "aruco_marker_cm": round(self.aruco.MARKER_SIZE_M * 100.0, 2),
                 "aruco_calibrated": self.sensor_id in self.aruco.calibrated_sensors,
                 "aruco_error": self.aruco_error or self.aruco.error,
                 "detections": list(self.detections),
@@ -1132,6 +1156,46 @@ def api_camera_frame():
     resp = Response(jpeg, mimetype="image/jpeg")
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp
+
+
+@app.route("/api/camera/aruco/calibrate", methods=["POST"])
+def api_aruco_calibrate():
+    """Fix ArUco distance scale.
+
+    Body: {"actual_cm": 15}  -> uses the nearest marker currently in view
+          {"marker_cm": 2.6} -> set the marker's black-square size directly
+    PnP distance scales linearly with marker size, so
+    new_size = old_size * actual / measured.
+    """
+    data = request.get_json() or {}
+    aruco = csi_camera.aruco
+    if not aruco.available:
+        return jsonify(success=False, error=aruco.error or "ArUco not available"), 503
+    old_cm = aruco.MARKER_SIZE_M * 100.0
+    try:
+        if "marker_cm" in data:
+            new_cm = float(data["marker_cm"])
+            measured = None
+        else:
+            actual = float(data.get("actual_cm", 0))
+            if actual <= 0:
+                return jsonify(success=False, error="actual_cm must be > 0"), 400
+            with csi_camera.lock:
+                dets = [d for d in csi_camera.detections if d.get("distance_cm")]
+            if not dets:
+                return jsonify(success=False, error="No marker in view - hold one in front of the camera"), 400
+            measured = dets[0]["distance_cm"]
+            new_cm = old_cm * actual / measured
+        aruco.set_marker_size_cm(new_cm)
+    except (TypeError, ValueError) as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    return jsonify(
+        success=True,
+        old_marker_cm=round(old_cm, 2),
+        marker_cm=round(new_cm, 2),
+        measured_cm=measured,
+        message=f"Marker size set to {new_cm:.2f} cm (was {old_cm:.2f} cm)",
+    )
 
 
 @app.route("/api/camera/status", methods=["GET"])

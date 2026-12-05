@@ -287,6 +287,15 @@
           <strong id="detectionStatus">Waiting</strong>
         </div>
       </div>
+
+      <div style="display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap; font-size: 12px;">
+        <span style="font-size: 0.75rem; color: var(--muted); text-transform: uppercase; font-weight: bold;">Distance Calibration:</span>
+        <input id="arucoActualCm" type="number" min="1" step="0.5" placeholder="Real distance (cm)"
+               style="width: 140px; padding: 5px 8px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: inherit;">
+        <button id="arucoCalibrateBtn" class="button" style="padding: 5px 12px; font-size: 12px;">Calibrate</button>
+        <span style="color: var(--muted);">Marker size: <strong id="arucoMarkerCm">--</strong> cm</span>
+        <span id="arucoCalibMsg" style="color: var(--muted);"></span>
+      </div>
     </section>
 
     <!-- PANEL 5: DETECTED BOXES -->

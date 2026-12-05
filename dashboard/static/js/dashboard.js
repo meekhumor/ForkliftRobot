@@ -738,6 +738,41 @@
     const detectionStatusEl = document.getElementById("detectionStatus");
     const boxTableBody = document.getElementById("boxTable");
     let currentArucoEnabled = true;
+    const arucoActualCmInput = document.getElementById("arucoActualCm");
+    const arucoCalibrateBtn = document.getElementById("arucoCalibrateBtn");
+    const arucoMarkerCmEl = document.getElementById("arucoMarkerCm");
+    const arucoCalibMsg = document.getElementById("arucoCalibMsg");
+
+    async function calibrateArucoDistance() {
+        const actual = parseFloat(arucoActualCmInput?.value);
+        if (!(actual > 0)) {
+            if (arucoCalibMsg) {
+                arucoCalibMsg.textContent = "Enter the measured camera-to-marker distance in cm.";
+                arucoCalibMsg.style.color = "#f87171";
+            }
+            return;
+        }
+        try {
+            const resp = await fetch("/api/camera/aruco/calibrate", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ actual_cm: actual }),
+            });
+            const data = await resp.json();
+            if (arucoCalibMsg) {
+                arucoCalibMsg.textContent = data.success
+                    ? `✓ Read ${data.measured_cm} cm → ${data.message}`
+                    : `✗ ${data.error}`;
+                arucoCalibMsg.style.color = data.success ? "#34d399" : "#f87171";
+            }
+            if (data.success && arucoMarkerCmEl) arucoMarkerCmEl.textContent = data.marker_cm;
+        } catch (err) {
+            if (arucoCalibMsg) {
+                arucoCalibMsg.textContent = `✗ ${err}`;
+                arucoCalibMsg.style.color = "#f87171";
+            }
+        }
+    }
     let currentCamSensor = 0;
     let currentCamFlip = "180";
     let camRetryTimer = null;
@@ -800,6 +835,9 @@
     }
 
     function updateArucoUI(st) {
+        if (arucoMarkerCmEl && typeof st.aruco_marker_cm === "number") {
+            arucoMarkerCmEl.textContent = st.aruco_marker_cm;
+        }
         if (typeof st.aruco_enabled === "boolean" && st.aruco_enabled !== currentArucoEnabled) {
             currentArucoEnabled = st.aruco_enabled;
             updateArucoButton();
@@ -941,6 +979,7 @@
         camFlipNoneBtn?.addEventListener("click", () => setCameraFlip("none"));
         camReconnectBtn?.addEventListener("click", () => startCameraStream(currentCamSensor));
         camArucoBtn?.addEventListener("click", toggleAruco);
+        arucoCalibrateBtn?.addEventListener("click", calibrateArucoDistance);
 
         setInterval(async () => {
             try {
