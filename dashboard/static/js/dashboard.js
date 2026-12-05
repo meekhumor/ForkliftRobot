@@ -731,9 +731,15 @@
     const camFlip180Btn = document.getElementById("camFlip180Btn");
     const camFlipHBtn = document.getElementById("camFlipHBtn");
     const camFlipNoneBtn = document.getElementById("camFlipNoneBtn");
+    const camArucoBtn = document.getElementById("camArucoBtn");
     const camReconnectBtn = document.getElementById("camReconnectBtn");
+    const markerIdEl = document.getElementById("markerId");
+    const markerDistanceEl = document.getElementById("markerDistance");
+    const detectionStatusEl = document.getElementById("detectionStatus");
+    const boxTableBody = document.getElementById("boxTable");
     let currentCamSensor = 0;
     let currentCamFlip = "180";
+    let currentArucoEnabled = true;
     let camRetryTimer = null;
 
     function updateCamButtons() {
@@ -756,6 +762,60 @@
             btn.style.background = active ? "#059669" : "#1e293b";
             btn.style.color = active ? "white" : "#94a3b8";
         });
+        if (camArucoBtn) {
+            camArucoBtn.textContent = currentArucoEnabled ? "ArUco: ON" : "ArUco: OFF";
+            camArucoBtn.style.background = currentArucoEnabled ? "#059669" : "#1e293b";
+            camArucoBtn.style.color = currentArucoEnabled ? "white" : "#94a3b8";
+        }
+    }
+
+    async function toggleArucoDetection() {
+        currentArucoEnabled = !currentArucoEnabled;
+        updateCamButtons();
+        try {
+            await fetch("/api/camera/select", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ aruco: currentArucoEnabled }),
+            });
+        } catch (_) {}
+    }
+
+    function updateArucoUI(st) {
+        const detections = Array.isArray(st.detections) ? st.detections : [];
+        if (detections.length > 0) {
+            const first = detections[0];
+            if (markerIdEl) {
+                markerIdEl.textContent = detections.map(d => `#${d.id}`).join(", ");
+            }
+            if (markerDistanceEl) {
+                markerDistanceEl.textContent = `${first.distance_cm.toFixed(1)} cm`;
+            }
+            if (detectionStatusEl) {
+                detectionStatusEl.textContent = `${detections.length} Detected`;
+                detectionStatusEl.style.color = "#34d399";
+            }
+            if (boxTableBody) {
+                boxTableBody.innerHTML = detections.map(d => `
+                    <tr>
+                        <td><strong>#${d.id}</strong></td>
+                        <td>${d.distance_cm.toFixed(1)} cm</td>
+                        <td>${d.destination}</td>
+                        <td><span style="color: #34d399; font-weight: 600;">${d.status}</span></td>
+                    </tr>
+                `).join("");
+            }
+        } else {
+            if (markerIdEl) markerIdEl.textContent = "--";
+            if (markerDistanceEl) markerDistanceEl.textContent = "-- cm";
+            if (detectionStatusEl) {
+                detectionStatusEl.textContent = st.aruco_enabled === false ? "Paused" : (st.streaming ? "Scanning..." : "Waiting");
+                detectionStatusEl.style.color = "";
+            }
+            if (boxTableBody) {
+                boxTableBody.innerHTML = `<tr><td colspan="4" class="empty">No boxes detected</td></tr>`;
+            }
+        }
     }
 
     async function setCameraFlip(mode) {
@@ -835,6 +895,7 @@
         camFlip180Btn?.addEventListener("click", () => setCameraFlip("180"));
         camFlipHBtn?.addEventListener("click", () => setCameraFlip("hflip"));
         camFlipNoneBtn?.addEventListener("click", () => setCameraFlip("none"));
+        camArucoBtn?.addEventListener("click", toggleArucoDetection);
         camReconnectBtn?.addEventListener("click", () => startCameraStream(currentCamSensor));
 
         setInterval(async () => {
@@ -846,8 +907,9 @@
                     cameraStatusTag.style.background = "#064e3b";
                     cameraStatusTag.style.color = "#6ee7b7";
                 }
+                updateArucoUI(st);
             } catch (_) {}
-        }, 2000);
+        }, 1000);
 
         startCameraStream(0);
     }

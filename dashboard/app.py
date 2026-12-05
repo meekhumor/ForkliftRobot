@@ -10,14 +10,17 @@ import urllib.request
 import urllib.error
 import urllib.parse
 import collections
+from datetime import datetime
 from pathlib import Path
 
 from flask import Flask, Response, jsonify, render_template, request
 
 try:
     import cv2
+    import numpy as np
 except ImportError:
     cv2 = None
+    np = None
 
 PROJECT = Path.home() / "Desktop" / "ForkliftRobot"
 LOG_DIR = PROJECT / "logs"
@@ -692,7 +695,9 @@ def api_initialpose():
 # ---------------- CSI Camera MJPEG Streaming ----------------
 
 class CSICameraManager:
-    """Lazy-loading Jetson CSI camera capture & MJPEG encoder."""
+    """Lazy-loading Jetson CSI camera capture, ArUco detector & MJPEG encoder."""
+
+    MARKER_SIZE_CM = float(os.environ.get("ARUCO_MARKER_CM", 10.0))
 
     def __init__(self):
         self.lock = threading.Lock()
@@ -700,6 +705,7 @@ class CSICameraManager:
         self.sensor_id = int(os.environ.get("CSI_SENSOR_ID", 0))
         # Default "180" because camera is mounted upside down; supports "180", "hflip", "vflip", "none"
         self.flip_mode = os.environ.get("CSI_FLIP_MODE", "180")
+        self.aruco_enabled = True
         self.cap = None
         self.running = False
         self.thread = None
@@ -710,6 +716,51 @@ class CSICameraManager:
         self.active_clients = 0
         self.fps = 0.0
         self.error = None
+        self.detections = []
+        self._last_logged_ids = None
+        self._last_periodic_log = 0.0
+        self.log_path = LOG_DIR / "camera.log"
+        self.focal_px_640 = self._load_focal_length()
+        self.aruco_dict, self.aruco_params, self.aruco_detector = self._init_aruco()
+
+    def _log(self, level: str, msg: str):
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] [{level}] {msg}\n"
+        try:
+            with open(self.log_path, "a", encoding="utf-8") as f:
+                f.write(line)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _load_focal_length() -> float:
+        calib_file = PROJECT / "camera" / "calibration" / "stereo_params.npz"
+        if np is not None and calib_file.exists():
+            try:
+                data = np.load(calib_file)
+                if "P1" in data:
+                    # P1[0, 0] is calibrated at 1280px width; scale to 640px stream width
+                    return float(data["P1"][0, 0]) * 0.5
+            except Exception:
+                pass
+        return 550.0  # sensible default focal length in px at 640px width
+
+    @staticmethod
+    def _init_aruco():
+        if cv2 is None or not hasattr(cv2, "aruco"):
+            return None, None, None
+        aruco = cv2.aruco
+        try:
+            if hasattr(aruco, "getPredefinedDictionary"):
+                dictionary = aruco.getPredefinedDictionary(aruco.DICT_4X4_50)
+                params = aruco.DetectorParameters()
+                detector = aruco.ArucoDetector(dictionary, params) if hasattr(aruco, "ArucoDetector") else None
+                return dictionary, params, detector
+            dictionary = aruco.Dictionary_get(aruco.DICT_4X4_50)
+            params = aruco.DetectorParameters_create()
+            return dictionary, params, None
+        except Exception:
+            return None, None, None
 
     @staticmethod
     def _csi_pipeline(sensor_id: int) -> str:
@@ -726,23 +777,29 @@ class CSICameraManager:
     def _open_capture(self, sensor_id: int):
         if cv2 is None:
             self.error = "OpenCV (cv2) is not installed in Python environment"
+            self._log("ERROR", self.error)
             return None
 
+        self._log("INFO", f"Opening CSI sensor {sensor_id} via GStreamer (nvarguscamerasrc, flip={self.flip_mode})...")
         # 1. Try Jetson GStreamer CSI pipeline
         cap = cv2.VideoCapture(self._csi_pipeline(sensor_id), cv2.CAP_GSTREAMER)
         if cap.isOpened():
             self.error = None
+            self._log("INFO", f"CSI sensor {sensor_id} opened successfully via GStreamer.")
             return cap
         cap.release()
 
         # 2. Fallback to standard V4L2 device index
+        self._log("WARN", f"GStreamer pipeline failed for sensor {sensor_id}, trying V4L2 fallback...")
         cap = cv2.VideoCapture(sensor_id)
         if cap.isOpened():
             self.error = None
+            self._log("INFO", f"Camera sensor {sensor_id} opened via V4L2 fallback.")
             return cap
         cap.release()
 
         self.error = f"Could not open CSI sensor {sensor_id} (check ribbon cable / nvargus-daemon)"
+        self._log("ERROR", self.error)
         return None
 
     def start(self, sensor_id=None):
@@ -762,6 +819,7 @@ class CSICameraManager:
             return True
 
     def _stop_locked(self):
+        was_running = self.running
         self.running = False
         if self.cap is not None:
             try:
@@ -771,7 +829,11 @@ class CSICameraManager:
             self.cap = None
         self.latest_jpeg = None
         self.fps = 0.0
+        self.detections = []
+        self._last_logged_ids = None
         self.frame_cond.notify_all()
+        if was_running:
+            self._log("INFO", f"Camera stream stopped (sensor {self.sensor_id}).")
 
     def stop(self):
         with self.lock:
@@ -780,7 +842,67 @@ class CSICameraManager:
     def set_flip_mode(self, mode: str):
         if mode in ("180", "hflip", "vflip", "none"):
             with self.lock:
-                self.flip_mode = mode
+                if self.flip_mode != mode:
+                    self.flip_mode = mode
+                    self._log("INFO", f"Camera orientation changed to '{mode}'.")
+
+    def set_aruco_enabled(self, enabled: bool):
+        with self.lock:
+            self.aruco_enabled = bool(enabled)
+            if not self.aruco_enabled:
+                self.detections = []
+            self._log("INFO", f"ArUco detection {'enabled' if self.aruco_enabled else 'disabled'}.")
+
+    def _detect_aruco(self, frame):
+        """Run ArUco DICT_4X4_50 detection and draw overlays on frame."""
+        if self.aruco_dict is None:
+            return []
+
+        if self.aruco_detector is not None:
+            corners, ids, _ = self.aruco_detector.detectMarkers(frame)
+        else:
+            corners, ids, _ = cv2.aruco.detectMarkers(
+                frame, self.aruco_dict, parameters=self.aruco_params
+            )
+
+        detections = []
+        if ids is not None and len(ids) > 0:
+            cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+            for marker_corners, marker_id_arr in zip(corners, ids):
+                marker_id = int(marker_id_arr[0])
+                pts = marker_corners[0]
+                # Average side length in pixels for monocular distance estimate
+                if np is not None:
+                    d0 = float(np.linalg.norm(pts[0] - pts[1]))
+                    d1 = float(np.linalg.norm(pts[1] - pts[2]))
+                    d2 = float(np.linalg.norm(pts[2] - pts[3]))
+                    d3 = float(np.linalg.norm(pts[3] - pts[0]))
+                    px_size = max(1.0, (d0 + d1 + d2 + d3) / 4.0)
+                else:
+                    px_size = max(1.0, abs(float(pts[1][0] - pts[0][0])))
+
+                distance_cm = round((self.MARKER_SIZE_CM * self.focal_px_640) / px_size, 1)
+                cx = int(sum(float(p[0]) for p in pts) / 4.0)
+                cy = int(min(float(p[1]) for p in pts)) - 10
+
+                label = f"ID {marker_id} | {distance_cm:.1f} cm"
+                cv2.putText(
+                    frame,
+                    label,
+                    (max(5, cx - 50), max(22, cy)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.55,
+                    (0, 255, 160),
+                    2,
+                )
+
+                detections.append({
+                    "id": marker_id,
+                    "distance_cm": distance_cm,
+                    "destination": f"Zone {marker_id}",
+                    "status": "Detected",
+                })
+        return detections
 
     def _capture_loop(self):
         cap = self._open_capture(self.sensor_id)
@@ -795,6 +917,7 @@ class CSICameraManager:
 
         fps_count = 0
         fps_start = time.time()
+        self._last_periodic_log = time.time()
 
         while True:
             with self.lock:
@@ -802,14 +925,17 @@ class CSICameraManager:
                     break
                 # Auto-release camera if no browser has watched for > 5 seconds
                 if self.active_clients <= 0 and (time.time() - self.last_client_time) > 5.0:
+                    self._log("INFO", "No active viewers for 5s; releasing camera.")
                     self._stop_locked()
                     break
                 flip_mode = self.flip_mode
+                aruco_enabled = self.aruco_enabled
 
             ret, frame = cap.read()
             if not ret or frame is None:
                 with self.lock:
                     self.error = f"Lost frames from CSI sensor {self.sensor_id}"
+                self._log("WARN", f"Frame read failed on CSI sensor {self.sensor_id}.")
                 time.sleep(0.05)
                 continue
 
@@ -827,6 +953,18 @@ class CSICameraManager:
                 new_h = int(h * (640.0 / w))
                 frame = cv2.resize(frame, (640, new_h), interpolation=cv2.INTER_AREA)
 
+            detections = self._detect_aruco(frame) if aruco_enabled else []
+
+            # Log ArUco detection changes
+            detected_ids = tuple(sorted(d["id"] for d in detections))
+            if detected_ids != self._last_logged_ids:
+                self._last_logged_ids = detected_ids
+                if detections:
+                    summary = ", ".join(f"ID {d['id']} ({d['distance_cm']} cm)" for d in detections)
+                    self._log("INFO", f"ArUco detected: {summary}")
+                else:
+                    self._log("INFO", "ArUco markers cleared from view.")
+
             ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
             if ok:
                 now = time.time()
@@ -837,11 +975,19 @@ class CSICameraManager:
                         self.fps = round(fps_count / elapsed, 1)
                         fps_count = 0
                         fps_start = now
+                    self.detections = detections
                     self.latest_jpeg = buf.tobytes()
                     self.frame_seq += 1
                     self.last_frame_time = now
                     self.error = None
                     self.frame_cond.notify_all()
+
+                if (now - self._last_periodic_log) >= 5.0:
+                    self._last_periodic_log = now
+                    self._log(
+                        "INFO",
+                        f"Streaming CSI sensor {self.sensor_id} | {self.fps} FPS | flip={flip_mode} | markers={len(detections)}"
+                    )
 
         try:
             cap.release()
@@ -852,11 +998,14 @@ class CSICameraManager:
         with self.lock:
             return {
                 "available": cv2 is not None,
+                "aruco_available": self.aruco_dict is not None,
+                "aruco_enabled": self.aruco_enabled,
                 "streaming": self.running and self.latest_jpeg is not None,
                 "sensor_id": self.sensor_id,
                 "flip_mode": self.flip_mode,
                 "fps": self.fps,
                 "clients": self.active_clients,
+                "detections": list(self.detections),
                 "error": self.error,
             }
 
@@ -959,6 +1108,9 @@ def api_camera_select():
 
     if "flip" in data:
         csi_camera.set_flip_mode(str(data["flip"]))
+
+    if "aruco" in data:
+        csi_camera.set_aruco_enabled(bool(data["aruco"]))
 
     if "sensor" in data:
         sensor = int(data["sensor"])
