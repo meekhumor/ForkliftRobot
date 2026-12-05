@@ -784,29 +784,32 @@ class CSICameraManager:
         # 1. Try Jetson GStreamer CSI pipeline (matches camera_test.py / aruco_test.py)
         cap = cv2.VideoCapture(self._csi_pipeline(sensor_id), cv2.CAP_GSTREAMER)
         if cap.isOpened():
-            ret, test_frame = cap.read()
-            if ret and test_frame is not None:
-                self.error = None
-                self._log("INFO", f"CSI sensor {sensor_id} opened successfully via GStreamer ({test_frame.shape[1]}x{test_frame.shape[0]}).")
-                return cap
-            self._log("WARN", f"GStreamer opened sensor {sensor_id} but initial frame read failed.")
-        cap.release()
-
-        # 2. Fallback to standard V4L2 only if it actually produces a valid frame
-        self._log("WARN", f"GStreamer pipeline failed for sensor {sensor_id}, trying V4L2 fallback...")
-        cap = cv2.VideoCapture(sensor_id)
-        if cap.isOpened():
-            ret, test_frame = cap.read()
-            if ret and test_frame is not None:
-                self.error = None
-                self._log("INFO", f"Camera sensor {sensor_id} opened via V4L2 fallback.")
-                return cap
-            self._log("WARN", f"V4L2 sensor {sensor_id} opened (likely raw Bayer), but frame read failed.")
-        cap.release()
+            # nvarguscamerasrc can take 1-2s to initialize ISP and emit the first frame
+            for _ in range(15):
+                ret, test_frame = cap.read()
+                if ret and test_frame is not None:
+                    self.error = None
+                    self._log("INFO", f"CSI sensor {sensor_id} opened successfully via GStreamer ({test_frame.shape[1]}x{test_frame.shape[0]}).")
+                    return cap
+                time.sleep(0.15)
+            self._log("WARN", f"GStreamer opened sensor {sensor_id} but no frames arrived after warm-up.")
+            cap.release()
+        else:
+            cap.release()
+            # 2. Try V4L2 only if GStreamer itself failed to open (e.g., USB webcam)
+            self._log("WARN", f"GStreamer failed to open sensor {sensor_id}, trying V4L2 fallback...")
+            cap = cv2.VideoCapture(sensor_id)
+            if cap.isOpened():
+                ret, test_frame = cap.read()
+                if ret and test_frame is not None:
+                    self.error = None
+                    self._log("INFO", f"Camera sensor {sensor_id} opened via V4L2 fallback.")
+                    return cap
+            cap.release()
 
         self.error = (
-            f"Could not read frames from CSI sensor {sensor_id}. "
-            "Try: sudo systemctl restart nvargus-daemon"
+            f"No frames from CSI sensor {sensor_id}. "
+            "Check CAM 0 vs CAM 1, ribbon cable, or run: sudo systemctl restart nvargus-daemon"
         )
         self._log("ERROR", self.error)
         return None
