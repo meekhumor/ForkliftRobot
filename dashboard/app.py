@@ -425,7 +425,8 @@ def api_estop():
     # 2. Publish zero cmd_vel in ROS
     stop_cmd = (
         f"source {ROS_SETUP} && "
-        "ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0, y: 0, z: 0}, angular: {x: 0, y: 0, z: 0}}'"
+        # timeout: --once waits forever for a subscriber if the ESP32 bridge isn't running
+        "timeout 5 ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0, y: 0, z: 0}, angular: {x: 0, y: 0, z: 0}}'"
     )
     subprocess.Popen(["bash", "-lc", stop_cmd], start_new_session=True)
 
@@ -904,7 +905,8 @@ def api_navigate_cancel():
 
     stop_cmd = (
         f"source {ROS_SETUP} && "
-        "ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0, y: 0, z: 0}, angular: {x: 0, y: 0, z: 0}}'"
+        # timeout: --once waits forever for a subscriber if the ESP32 bridge isn't running
+        "timeout 5 ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist '{linear: {x: 0, y: 0, z: 0}, angular: {x: 0, y: 0, z: 0}}'"
     )
     return jsonify(success=True, message="Navigation cancelled")
 
@@ -939,7 +941,7 @@ def api_initialpose():
             }
         }
         yaml_arg = shlex.quote(json.dumps(msg))
-        cmd = f"source {ROS_SETUP} && ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped {yaml_arg}"
+        cmd = f"source {ROS_SETUP} && timeout 10 ros2 topic pub --once /initialpose geometry_msgs/msg/PoseWithCovarianceStamped {yaml_arg}"
         subprocess.Popen(["bash", "-lc", cmd], start_new_session=True)
         return jsonify(success=True, message=f"Initial pose broadcast to X: {x:.2f}, Y: {y:.2f}")
     except Exception as exc:
