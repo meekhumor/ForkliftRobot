@@ -25,11 +25,9 @@ try:
     import numpy as np
 except ImportError:
     cv2 = None
-    
-PROJECT = Path(__file__).resolve().parent.parent
     np = None
 
-PROJECT = Path.home() / "Desktop" / "ForkliftRobot"
+PROJECT = Path(__file__).resolve().parent.parent
 LOG_DIR = PROJECT / "logs"
 MAP_DIR = PROJECT / "maps"
 ACTIVE_MAP_FILE = MAP_DIR / ".active_map"
@@ -1176,11 +1174,15 @@ class CSICameraManager:
         cap = self._open_capture(self.sensor_id)
         if cap is None:
             with self.lock:
-                self.running = False
-                self.frame_cond.notify_all()
+                if self.thread is threading.current_thread():
+                    self.running = False
+                    self.frame_cond.notify_all()
             return
 
         with self.lock:
+            if not self.running or self.thread is not threading.current_thread():
+                cap.release()
+                return
             self.cap = cap
 
         fps_count = 0
@@ -1191,7 +1193,8 @@ class CSICameraManager:
 
         while True:
             with self.lock:
-                if not self.running:
+                # Exit if stopped, or if a newer capture thread replaced this one
+                if not self.running or self.thread is not threading.current_thread():
                     break
                 # Auto-release camera if no browser has watched for > 5 seconds
                 if self.active_clients <= 0 and (time.time() - self.last_client_time) > 5.0:
@@ -1213,7 +1216,9 @@ class CSICameraManager:
                 if consecutive_failures >= 20:
                     self._log("ERROR", f"Stopping CSI sensor {self.sensor_id} after 20 consecutive failed reads.")
                     with self.lock:
-                        self._stop_locked()
+                        # Don't tear down a newer stream that replaced this thread
+                        if self.thread is threading.current_thread():
+                            self._stop_locked()
                     break
                 time.sleep(0.05)
                 continue
@@ -1327,7 +1332,7 @@ def api_camera_stream():
                 with csi_camera.lock:
                     if not csi_camera.running:
                         break
-                    if csi_camera.frame_seq == last_seq:
+                    if csi_camera.frame_seq == last_seq or csi_camera.latest_jpeg is None:
                         csi_camera.frame_cond.wait(timeout=0.5)
                     if not csi_camera.running:
                         break
