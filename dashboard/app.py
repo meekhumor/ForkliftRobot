@@ -14,6 +14,8 @@ from pathlib import Path
 
 from flask import Flask, Response, jsonify, render_template, request
 
+from pallet_align import AlignConfig, PalletAligner
+
 try:
     import cv2
 except ImportError:
@@ -389,6 +391,10 @@ def api_motor():
         left = left or body.get("left") or body.get("l")
         right = right or body.get("right") or body.get("r")
 
+    # Any manual drive command overrides autonomous alignment
+    if align_runner.running() and (action not in (None, "PING") or left is not None):
+        align_runner.stop("Manual control override")
+
     if left is not None and right is not None:
         ok, msg = send_esp32_drive(left, right)
         return jsonify(success=ok, message=msg)
@@ -403,6 +409,9 @@ def api_motor():
 @app.route("/api/estop", methods=["POST"])
 def api_estop():
     """Emergency Stop: immediately halts all ESP32 motors and stops ROS movement."""
+    # 0. Abort autonomous pallet alignment (defined later in this module)
+    align_runner.stop("EMERGENCY STOP")
+
     # 1. Direct hardware stop on ESP32
     ok, msg = send_esp32_cmd("X")
 
@@ -1156,6 +1165,147 @@ def api_camera_frame():
     resp = Response(jpeg, mimetype="image/jpeg")
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     return resp
+
+
+# ---------------- ArUco Pallet Alignment (autonomous) ----------------
+
+class AlignRunner:
+    """Runs PalletAligner at 10 Hz on live camera detections and drives the ESP32.
+
+    Safety:
+      - ESP32 firmware stops motors if no command arrives for 500 ms; we send every 100 ms.
+      - Stale camera frames (> 0.5 s old) are treated as "no marker" -> motors stop.
+      - E-STOP / any manual motor command calls stop().
+      - Motors are always sent a stop when the run ends, for any reason.
+    """
+
+    TICK_S = 0.1
+    STALE_FRAME_S = 0.5
+
+    def __init__(self, camera):
+        self.camera = camera
+        self.lock = threading.Lock()
+        self.thread = None
+        self.aligner = None
+        self.stop_requested = False
+        self.last = None          # last AlignCommand dict
+        self.config = None
+        self.dry_run = False
+        self.esp_errors = 0
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, config: AlignConfig, dry_run: bool = False):
+        with self.lock:
+            if self.running():
+                raise RuntimeError("Alignment already running")
+            self.aligner = PalletAligner(config)
+            self.config = config
+            self.dry_run = dry_run
+            self.stop_requested = False
+            self.esp_errors = 0
+            self.last = {"left": 0, "right": 0, "state": "STARTING", "message": "Starting...",
+                         "target": None, "elapsed_s": 0.0}
+            self.camera.set_aruco_enabled(True)
+            self.camera.start()
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+
+    def stop(self, reason="Stopped by user"):
+        with self.lock:
+            was_running = self.running()
+            self.stop_requested = True
+            if self.aligner is not None and not self.aligner.finished:
+                self.last = self.aligner.stop(reason).to_dict()
+            thread = self.thread
+        # Wait for the loop to send its final stop, so it can't land *after* a
+        # manual command that is about to be forwarded by the caller.
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=1.5)
+        if was_running and not self.dry_run:
+            send_esp32_drive(0, 0)
+        return was_running
+
+    def _loop(self):
+        try:
+            while True:
+                tick_start = time.time()
+                with self.lock:
+                    if self.stop_requested or self.aligner.finished:
+                        break
+                # Keep the camera alive even if no browser is watching the stream
+                with self.camera.lock:
+                    self.camera.last_client_time = tick_start
+                    fresh = (tick_start - self.camera.last_frame_time) <= self.STALE_FRAME_S
+                    detections = list(self.camera.detections) if fresh else []
+                if not self.camera.running:
+                    self.camera.start()
+
+                with self.lock:
+                    if self.stop_requested:
+                        break
+                    command = self.aligner.update(detections, tick_start)
+                    result = command.to_dict()
+                    if not fresh:
+                        result["message"] = "Camera frames stale - " + result["message"]
+                    self.last = result
+
+                if not self.dry_run:
+                    ok, _ = send_esp32_drive(command.left, command.right)
+                    self.esp_errors = 0 if ok else self.esp_errors + 1
+                    if self.esp_errors >= 5:
+                        with self.lock:
+                            self.aligner.state = "FAILED"
+                            self.last = {**self.last, "left": 0, "right": 0, "state": "FAILED",
+                                         "message": "ESP32 not responding - aborted"}
+                        break
+
+                time.sleep(max(0.0, self.TICK_S - (time.time() - tick_start)))
+        finally:
+            if not self.dry_run:
+                send_esp32_drive(0, 0)
+                send_esp32_cmd("S")
+
+    def status(self):
+        with self.lock:
+            return {
+                "running": self.running(),
+                "dry_run": self.dry_run,
+                "config": vars(self.config) if self.config else None,
+                **(self.last or {"state": "IDLE", "message": "Idle", "left": 0, "right": 0,
+                                 "target": None, "elapsed_s": 0.0}),
+            }
+
+
+align_runner = AlignRunner(csi_camera)
+
+
+@app.route("/api/align/start", methods=["POST"])
+def api_align_start():
+    data = request.get_json() or {}
+    try:
+        config = AlignConfig.from_dict(data)
+    except (TypeError, ValueError) as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    if not csi_camera.aruco.available:
+        return jsonify(success=False, error=csi_camera.aruco.error or "ArUco not available"), 503
+    try:
+        align_runner.start(config, dry_run=bool(data.get("dry_run")))
+    except RuntimeError as exc:
+        return jsonify(success=False, error=str(exc)), 409
+    return jsonify(success=True, **align_runner.status())
+
+
+@app.route("/api/align/stop", methods=["POST"])
+def api_align_stop():
+    align_runner.stop()
+    return jsonify(success=True, **align_runner.status())
+
+
+@app.route("/api/align/status", methods=["GET"])
+def api_align_status():
+    return jsonify(success=True, **align_runner.status())
 
 
 @app.route("/api/camera/aruco/calibrate", methods=["POST"])

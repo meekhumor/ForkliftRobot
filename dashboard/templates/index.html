@@ -298,6 +298,56 @@
       </div>
     </section>
 
+    <!-- PANEL 4b: ARUCO PALLET ALIGNMENT (AUTONOMOUS) -->
+    <section class="panel align-panel">
+      <div class="panel-heading">
+        <div>
+          <h2>Pallet Alignment</h2>
+          <p>Autonomous ArUco approach: centre on marker, stop at target distance</p>
+        </div>
+        <span class="tag" id="alignStateTag">IDLE</span>
+      </div>
+
+      <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; font-size: 12px;">
+        <label style="display: flex; flex-direction: column; gap: 4px; color: var(--muted);">Target distance (cm)
+          <input id="alignTargetCm" type="number" min="3" max="300" step="1" value="20" class="align-input">
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 4px; color: var(--muted);">Marker ID (blank = nearest)
+          <input id="alignMarkerId" type="number" min="0" step="1" placeholder="any" class="align-input">
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 4px; color: var(--muted);">Max speed (PWM)
+          <input id="alignMaxSpeed" type="number" min="0" max="255" step="5" value="110" class="align-input">
+        </label>
+        <label style="display: flex; flex-direction: column; gap: 4px; color: var(--muted);">Min speed (PWM)
+          <input id="alignMinSpeed" type="number" min="0" max="255" step="5" value="70" class="align-input">
+        </label>
+      </div>
+
+      <div style="display: flex; gap: 8px; margin-top: 10px; align-items: center; flex-wrap: wrap;">
+        <button id="alignStartBtn" class="button" style="padding: 6px 14px; font-size: 13px; background: #059669; color: white;">▶ Start Alignment</button>
+        <button id="alignStopBtn" class="button" style="padding: 6px 14px; font-size: 13px; background: #b91c1c; color: white;">■ Stop</button>
+        <label style="display: flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);">
+          <input id="alignDryRun" type="checkbox"> Dry run (no motors)
+        </label>
+      </div>
+
+      <div class="camera-info" style="margin-top: 10px;">
+        <div>
+          <span>Forward</span>
+          <strong id="alignForward">-- cm</strong>
+        </div>
+        <div>
+          <span>Bearing</span>
+          <strong id="alignBearing">--°</strong>
+        </div>
+        <div>
+          <span>Wheels L / R</span>
+          <strong id="alignWheels">0 / 0</strong>
+        </div>
+      </div>
+      <p id="alignMessage" style="margin: 8px 0 0; font-size: 12px; color: var(--muted);">Idle</p>
+    </section>
+
     <!-- PANEL 5: DETECTED BOXES -->
     <section class="panel">
       <div class="panel-heading">

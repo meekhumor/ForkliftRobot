@@ -643,3 +643,15 @@ footer span {
   background: #334155;
   border-radius: 3px;
 }
+
+/* Pallet alignment panel */
+.align-input {
+  padding: 6px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: #0f172a;
+  color: inherit;
+  font-size: 13px;
+  width: 100%;
+  box-sizing: border-box;
+}

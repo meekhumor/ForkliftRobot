@@ -1002,6 +1002,96 @@
     }
 
     // ---------------------------------------------------------------------------
+    // 4b. ArUco Pallet Alignment (autonomous approach via /api/align/*)
+    // ---------------------------------------------------------------------------
+    const alignStateTag = document.getElementById("alignStateTag");
+    const alignStartBtn = document.getElementById("alignStartBtn");
+    const alignStopBtn = document.getElementById("alignStopBtn");
+    const alignMessage = document.getElementById("alignMessage");
+    const alignForward = document.getElementById("alignForward");
+    const alignBearing = document.getElementById("alignBearing");
+    const alignWheels = document.getElementById("alignWheels");
+
+    const ALIGN_STATE_COLORS = {
+        IDLE: ["#1e293b", "#94a3b8"],
+        STARTING: ["#1e3a8a", "#93c5fd"],
+        ROTATING: ["#1e3a8a", "#93c5fd"],
+        APPROACHING: ["#1e3a8a", "#93c5fd"],
+        BACKING: ["#78350f", "#fcd34d"],
+        SEARCHING: ["#78350f", "#fcd34d"],
+        DONE: ["#064e3b", "#6ee7b7"],
+        FAILED: ["#7f1d1d", "#fecaca"],
+        STOPPED: ["#7f1d1d", "#fecaca"],
+    };
+
+    function renderAlignStatus(st) {
+        const state = st.state || "IDLE";
+        if (alignStateTag) {
+            alignStateTag.textContent = st.running && st.dry_run ? `${state} (DRY RUN)` : state;
+            const [bg, fg] = ALIGN_STATE_COLORS[state] || ALIGN_STATE_COLORS.IDLE;
+            alignStateTag.style.background = bg;
+            alignStateTag.style.color = fg;
+        }
+        if (alignMessage) alignMessage.textContent = st.message || "";
+        const t = st.target;
+        if (alignForward) alignForward.textContent = t && typeof t.forward_cm === "number" ? `${t.forward_cm.toFixed(1)} cm` : "-- cm";
+        if (alignBearing) alignBearing.textContent = t && typeof t.bearing_deg === "number" ? `${t.bearing_deg > 0 ? "+" : ""}${t.bearing_deg.toFixed(1)}°` : "--°";
+        if (alignWheels) alignWheels.textContent = `${st.left ?? 0} / ${st.right ?? 0}`;
+        if (alignStartBtn) alignStartBtn.disabled = !!st.running;
+    }
+
+    async function pollAlignStatus() {
+        try {
+            const resp = await fetch("/api/align/status", { cache: "no-store" });
+            renderAlignStatus(await resp.json());
+        } catch (_) {}
+    }
+
+    function readAlignNumber(id) {
+        const el = document.getElementById(id);
+        if (!el || el.value.trim() === "") return null;
+        const v = Number(el.value);
+        return Number.isFinite(v) ? v : null;
+    }
+
+    alignStartBtn?.addEventListener("click", async () => {
+        const body = {
+            target_cm: readAlignNumber("alignTargetCm") ?? 20,
+            marker_id: readAlignNumber("alignMarkerId"),
+            max_speed: readAlignNumber("alignMaxSpeed") ?? 110,
+            min_speed: readAlignNumber("alignMinSpeed") ?? 70,
+            dry_run: !!document.getElementById("alignDryRun")?.checked,
+        };
+        try {
+            const resp = await fetch("/api/align/start", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(body),
+            });
+            const data = await resp.json();
+            if (!data.success && alignMessage) {
+                alignMessage.textContent = `✗ ${data.error}`;
+                return;
+            }
+            renderAlignStatus(data);
+        } catch (err) {
+            if (alignMessage) alignMessage.textContent = `✗ ${err}`;
+        }
+    });
+
+    alignStopBtn?.addEventListener("click", async () => {
+        try {
+            const resp = await fetch("/api/align/stop", { method: "POST" });
+            renderAlignStatus(await resp.json());
+        } catch (_) {}
+    });
+
+    if (alignStateTag) {
+        setInterval(pollAlignStatus, 300);
+        pollAlignStatus();
+    }
+
+    // ---------------------------------------------------------------------------
     // 5. Mapping & Navigation API Requests
     // ---------------------------------------------------------------------------
     async function apiPost(endpoint, body = {}) {
