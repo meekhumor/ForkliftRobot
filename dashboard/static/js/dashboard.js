@@ -722,8 +722,49 @@
     }
 
     // ---------------------------------------------------------------------------
-    // 4. Camera Stream Handling
+    // 4. Live CSI Camera Stream Handling (Flask MJPEG on /api/camera/stream)
     // ---------------------------------------------------------------------------
+    const cameraStatusTag = document.getElementById("cameraStatusTag");
+    const cameraPlaceholderMsg = document.getElementById("cameraPlaceholderMsg");
+    const camSensor0Btn = document.getElementById("camSensor0Btn");
+    const camSensor1Btn = document.getElementById("camSensor1Btn");
+    const camReconnectBtn = document.getElementById("camReconnectBtn");
+    let currentCamSensor = 0;
+    let camRetryTimer = null;
+
+    function updateCamButtons() {
+        if (camSensor0Btn) {
+            camSensor0Btn.style.background = currentCamSensor === 0 ? "#2563eb" : "#1e293b";
+            camSensor0Btn.style.color = currentCamSensor === 0 ? "white" : "#94a3b8";
+        }
+        if (camSensor1Btn) {
+            camSensor1Btn.style.background = currentCamSensor === 1 ? "#2563eb" : "#1e293b";
+            camSensor1Btn.style.color = currentCamSensor === 1 ? "white" : "#94a3b8";
+        }
+    }
+
+    function startCameraStream(sensor = currentCamSensor) {
+        if (!cameraFeed) return;
+        currentCamSensor = sensor;
+        updateCamButtons();
+
+        if (camRetryTimer) {
+            clearTimeout(camRetryTimer);
+            camRetryTimer = null;
+        }
+
+        if (cameraStatusTag) {
+            cameraStatusTag.textContent = `CAM ${sensor}: CONNECTING`;
+            cameraStatusTag.style.background = "#1e3a8a";
+            cameraStatusTag.style.color = "#93c5fd";
+        }
+        if (cameraPlaceholderMsg) {
+            cameraPlaceholderMsg.textContent = `Connecting to CSI sensor ${sensor}...`;
+        }
+
+        cameraFeed.src = `/api/camera/stream?sensor=${sensor}&t=${Date.now()}`;
+    }
+
     if (cameraFeed) {
         cameraFeed.style.display = "block";
         cameraFeed.style.width = "100%";
@@ -732,13 +773,41 @@
 
         cameraFeed.onload = () => {
             if (cameraPlaceholder) cameraPlaceholder.style.display = "none";
+            if (cameraStatusTag) {
+                cameraStatusTag.textContent = `LIVE · CAM ${currentCamSensor}`;
+                cameraStatusTag.style.background = "#064e3b";
+                cameraStatusTag.style.color = "#6ee7b7";
+            }
         };
 
-        cameraFeed.onerror = () => {
+        cameraFeed.onerror = async () => {
             if (cameraPlaceholder) cameraPlaceholder.style.display = "flex";
+            if (cameraStatusTag) {
+                cameraStatusTag.textContent = `CAM ${currentCamSensor}: OFFLINE`;
+                cameraStatusTag.style.background = "#7f1d1d";
+                cameraStatusTag.style.color = "#fecaca";
+            }
+            try {
+                const resp = await fetch("/api/camera/status");
+                const st = await resp.json();
+                if (cameraPlaceholderMsg) {
+                    cameraPlaceholderMsg.textContent = st.error || `Waiting for CSI sensor ${currentCamSensor}...`;
+                }
+            } catch (_) {
+                if (cameraPlaceholderMsg) {
+                    cameraPlaceholderMsg.textContent = "Waiting for CSI camera stream...";
+                }
+            }
+            if (!camRetryTimer) {
+                camRetryTimer = setTimeout(() => startCameraStream(currentCamSensor), 4000);
+            }
         };
 
-        cameraFeed.src = `http://${window.location.hostname}:8080/stream?topic=/camera/annotated/image_raw`;
+        camSensor0Btn?.addEventListener("click", () => startCameraStream(0));
+        camSensor1Btn?.addEventListener("click", () => startCameraStream(1));
+        camReconnectBtn?.addEventListener("click", () => startCameraStream(currentCamSensor));
+
+        startCameraStream(0);
     }
 
     // ---------------------------------------------------------------------------

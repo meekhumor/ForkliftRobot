@@ -12,7 +12,12 @@ import urllib.parse
 import collections
 from pathlib import Path
 
-from flask import Flask, jsonify, render_template, request
+from flask import Flask, Response, jsonify, render_template, request
+
+try:
+    import cv2
+except ImportError:
+    cv2 = None
 
 PROJECT = Path.home() / "Desktop" / "ForkliftRobot"
 LOG_DIR = PROJECT / "logs"
@@ -684,10 +689,223 @@ def api_initialpose():
         return jsonify(success=False, error=str(exc)), 500
 
 
+# ---------------- CSI Camera MJPEG Streaming ----------------
+
+class CSICameraManager:
+    """Lazy-loading Jetson CSI camera capture & MJPEG encoder."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.sensor_id = int(os.environ.get("CSI_SENSOR_ID", 0))
+        self.cap = None
+        self.running = False
+        self.thread = None
+        self.latest_jpeg = None
+        self.last_frame_time = 0.0
+        self.last_client_time = 0.0
+        self.active_clients = 0
+        self.error = None
+
+    @staticmethod
+    def _csi_pipeline(sensor_id: int) -> str:
+        return (
+            f"nvarguscamerasrc sensor-id={sensor_id} ! "
+            "video/x-raw(memory:NVMM),width=1280,height=720,framerate=30/1 ! "
+            "nvvidconv ! "
+            "video/x-raw,format=BGRx ! "
+            "videoconvert ! "
+            "video/x-raw,format=BGR ! "
+            "appsink drop=1"
+        )
+
+    def _open_capture(self, sensor_id: int):
+        if cv2 is None:
+            self.error = "OpenCV (cv2) is not installed in Python environment"
+            return None
+
+        # 1. Try Jetson GStreamer CSI pipeline
+        cap = cv2.VideoCapture(self._csi_pipeline(sensor_id), cv2.CAP_GSTREAMER)
+        if cap.isOpened():
+            self.error = None
+            return cap
+        cap.release()
+
+        # 2. Fallback to standard V4L2 device index
+        cap = cv2.VideoCapture(sensor_id)
+        if cap.isOpened():
+            self.error = None
+            return cap
+        cap.release()
+
+        self.error = f"Could not open CSI sensor {sensor_id} (check ribbon cable / nvargus-daemon)"
+        return None
+
+    def start(self, sensor_id=None):
+        with self.lock:
+            if sensor_id is not None and int(sensor_id) != self.sensor_id:
+                self.sensor_id = int(sensor_id)
+                self._stop_locked()
+
+            if self.running and self.thread is not None and self.thread.is_alive():
+                return True
+
+            self.error = None
+            self.running = True
+            self.last_client_time = time.time()
+            self.thread = threading.Thread(target=self._capture_loop, daemon=True)
+            self.thread.start()
+            return True
+
+    def _stop_locked(self):
+        self.running = False
+        if self.cap is not None:
+            try:
+                self.cap.release()
+            except Exception:
+                pass
+            self.cap = None
+        self.latest_jpeg = None
+
+    def stop(self):
+        with self.lock:
+            self._stop_locked()
+
+    def _capture_loop(self):
+        cap = self._open_capture(self.sensor_id)
+        if cap is None:
+            with self.lock:
+                self.running = False
+            return
+
+        with self.lock:
+            self.cap = cap
+
+        while True:
+            with self.lock:
+                if not self.running:
+                    break
+                # Auto-release camera if no browser has watched for > 5 seconds
+                if self.active_clients <= 0 and (time.time() - self.last_client_time) > 5.0:
+                    self._stop_locked()
+                    break
+
+            ret, frame = cap.read()
+            if not ret or frame is None:
+                with self.lock:
+                    self.error = f"Lost frames from CSI sensor {self.sensor_id}"
+                time.sleep(0.1)
+                continue
+
+            # Resize for smooth low-latency Wi-Fi streaming
+            h, w = frame.shape[:2]
+            if w > 800:
+                new_h = int(h * (800.0 / w))
+                frame = cv2.resize(frame, (800, new_h), interpolation=cv2.INTER_AREA)
+
+            ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            if ok:
+                with self.lock:
+                    self.latest_jpeg = buf.tobytes()
+                    self.last_frame_time = time.time()
+                    self.error = None
+
+            time.sleep(0.03)  # ~30 fps cap
+
+        try:
+            cap.release()
+        except Exception:
+            pass
+
+    def get_status(self):
+        with self.lock:
+            return {
+                "available": cv2 is not None,
+                "streaming": self.running and self.latest_jpeg is not None,
+                "sensor_id": self.sensor_id,
+                "clients": self.active_clients,
+                "error": self.error,
+            }
+
+
+csi_camera = CSICameraManager()
+
+
+@app.route("/api/camera/stream")
+def api_camera_stream():
+    """Stream live MJPEG video from the Jetson CSI camera."""
+    if cv2 is None:
+        return jsonify(success=False, error="OpenCV (cv2) not installed"), 503
+
+    sensor_param = request.args.get("sensor")
+    sensor_id = int(sensor_param) if sensor_param in ("0", "1") else None
+    csi_camera.start(sensor_id=sensor_id)
+
+    # Wait briefly for the first frame (or immediate error)
+    deadline = time.time() + 4.0
+    while time.time() < deadline:
+        with csi_camera.lock:
+            if csi_camera.latest_jpeg is not None:
+                break
+            if not csi_camera.running and csi_camera.error:
+                return jsonify(success=False, error=csi_camera.error), 503
+        time.sleep(0.05)
+
+    def generate():
+        with csi_camera.lock:
+            csi_camera.active_clients += 1
+            csi_camera.last_client_time = time.time()
+        last_sent_time = 0.0
+        try:
+            while True:
+                with csi_camera.lock:
+                    if not csi_camera.running:
+                        break
+                    jpeg = csi_camera.latest_jpeg
+                    frame_time = csi_camera.last_frame_time
+                    csi_camera.last_client_time = time.time()
+
+                if jpeg is not None and frame_time > last_sent_time:
+                    last_sent_time = frame_time
+                    yield (
+                        b"--frame\r\n"
+                        b"Content-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n"
+                    )
+                else:
+                    time.sleep(0.03)
+        finally:
+            with csi_camera.lock:
+                csi_camera.active_clients = max(0, csi_camera.active_clients - 1)
+                csi_camera.last_client_time = time.time()
+
+    return Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+
+@app.route("/api/camera/status", methods=["GET"])
+def api_camera_status():
+    return jsonify(success=True, **csi_camera.get_status())
+
+
+@app.route("/api/camera/select", methods=["POST"])
+def api_camera_select():
+    data = request.get_json() or {}
+    action = data.get("action", "start")
+    if action == "stop":
+        csi_camera.stop()
+        return jsonify(success=True, message="Camera stream stopped", **csi_camera.get_status())
+
+    sensor = int(data.get("sensor", csi_camera.sensor_id))
+    if sensor not in (0, 1):
+        return jsonify(success=False, error="sensor must be 0 or 1"), 400
+    csi_camera.stop()
+    time.sleep(0.2)
+    csi_camera.start(sensor_id=sensor)
+    return jsonify(success=True, message=f"Switched to CSI sensor {sensor}", **csi_camera.get_status())
+
+
 if __name__ == "__main__":
     try:
         start_process("rosbridge")
     except Exception as exc:
         print(f"Notice: rosbridge auto-start: {exc}")
     print("Forklift Robot Complete Control Center starting on port 8000...")
-    app.run(host="0.0.0.0", port=8000, debug=False)
+    app.run(host="0.0.0.0", port=8000, debug=False, threaded=True)

@@ -242,22 +242,29 @@
       </button>
     </section>
 
-    <!-- PANEL 4: LIVE STEREO CAMERA -->
+    <!-- PANEL 4: LIVE CSI CAMERA -->
     <section class="panel camera-panel">
       <div class="panel-heading">
         <div>
-          <h2>Live Stereo Camera</h2>
-          <p>ArUco detection and depth estimation</p>
+          <h2>Live CSI Camera</h2>
+          <p>Jetson CSI live video feed &amp; detection view</p>
         </div>
-        <span class="tag">STEREO</span>
+        <span class="tag" id="cameraStatusTag">WAITING</span>
+      </div>
+
+      <div style="display: flex; gap: 8px; margin-bottom: 10px; align-items: center; flex-wrap: wrap;">
+        <span style="font-size: 0.75rem; color: var(--muted); text-transform: uppercase; font-weight: bold;">CSI Port:</span>
+        <button id="camSensor0Btn" class="button" style="padding: 5px 12px; font-size: 12px; background: #2563eb; color: white;">CAM 0</button>
+        <button id="camSensor1Btn" class="button" style="padding: 5px 12px; font-size: 12px; background: #1e293b; color: #94a3b8;">CAM 1</button>
+        <button id="camReconnectBtn" class="button" style="padding: 5px 12px; font-size: 12px;">🔄 Reconnect</button>
       </div>
 
       <div class="visual-area camera-view">
-        <img id="cameraFeed" alt="Live robot camera feed">
+        <img id="cameraFeed" alt="Live robot CSI camera feed">
         <div class="camera-placeholder" id="cameraPlaceholder">
           <div class="placeholder-icon">◉</div>
-          <h3>Camera Feed</h3>
-          <p>Waiting for camera stream</p>
+          <h3>CSI Camera Feed</h3>
+          <p id="cameraPlaceholderMsg">Connecting to CSI camera...</p>
         </div>
       </div>
 
