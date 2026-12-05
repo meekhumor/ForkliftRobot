@@ -113,11 +113,31 @@
         <span class="tag" id="mapStatus">WAITING</span>
       </div>
 
+      <!-- SAVED MAP SELECTOR -->
+      <div style="display: flex; gap: 8px; margin-bottom: 10px; align-items: center; flex-wrap: wrap;">
+        <span style="font-size: 0.75rem; color: var(--muted); text-transform: uppercase; font-weight: bold;">Active Map:</span>
+        <select id="mapSelect" style="flex: 1; min-width: 180px; max-width: 320px; padding: 7px 10px; border-radius: 8px; background: var(--surface-light, #1e293b); border: 1px solid var(--border, #334155); color: var(--text, #e2e8f0); font-size: 13px;">
+          <option value="">Loading maps...</option>
+        </select>
+        <button id="refreshMapsBtn" class="button" style="min-height: 32px; padding: 6px 10px; font-size: 12px;" title="Refresh saved maps">↻</button>
+        <button id="deleteMapBtn" class="button" style="min-height: 32px; padding: 6px 10px; font-size: 12px; background: #7f1d1d; border-color: #ef4444; color: #fecaca;" title="Delete selected map">🗑 Delete</button>
+        <span id="activeMapInfo" style="font-size: 11px; color: var(--muted);"></span>
+      </div>
+
       <!-- MAP CLICK MODE TOGGLE -->
       <div style="display: flex; gap: 8px; margin-bottom: 10px; align-items: center; flex-wrap: wrap;">
         <span style="font-size: 0.75rem; color: var(--muted); text-transform: uppercase; font-weight: bold;">Map Click Action:</span>
         <button id="modeGoalBtn" class="button" style="padding: 6px 14px; font-size: 12px; background: #2563eb; color: white;">🎯 Set Nav Goal</button>
         <button id="modeInitialPoseBtn" class="button" style="padding: 6px 14px; font-size: 12px; background: #1e293b; color: #94a3b8;">📍 2D Pose Estimate (Initial Pose)</button>
+        <button id="modeCropBtn" class="button" style="padding: 6px 14px; font-size: 12px; background: #1e293b; color: #94a3b8;">✂️ Crop Map</button>
+      </div>
+
+      <!-- CROP CONTROLS (SHOWN IN CROP MODE) -->
+      <div id="cropControls" style="display: none; gap: 8px; margin-bottom: 10px; padding: 8px 12px; border-radius: 8px; background: rgba(245, 158, 11, 0.12); border: 1px solid #f59e0b; align-items: center; flex-wrap: wrap;">
+        <span id="cropInfo" style="font-size: 12px; color: #fde68a; flex: 1;">Drag a rectangle on the map to select the region to keep.</span>
+        <button id="applyCropBtn" class="button" style="min-height: 30px; padding: 5px 12px; font-size: 12px; background: #d97706; border-color: #f59e0b; color: white;" disabled>✓ Apply Crop</button>
+        <button id="saveCropAsBtn" class="button" style="min-height: 30px; padding: 5px 12px; font-size: 12px; background: #1e293b; color: #e2e8f0;" disabled>Save As...</button>
+        <button id="cancelCropBtn" class="button" style="min-height: 30px; padding: 5px 12px; font-size: 12px; background: #374151; color: #e5e7eb;">✕ Cancel</button>
       </div>
 
       <div class="visual-area" id="mapView" style="cursor: crosshair;">

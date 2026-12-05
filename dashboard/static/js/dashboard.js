@@ -259,35 +259,76 @@
     let latestMap = null;
     let selectedGoal = null;
     let selectedInitialPose = null;
-    let mapClickMode = "goal"; // "goal" or "initialpose"
+    let mapClickMode = "goal"; // "goal", "initialpose", or "crop"
     let mapRenderMetrics = null;
     let cachedOffscreenMap = null;
     let currentRobotPose = null;
     let robotTrail = [];
     let currentNavPath = [];
+    let cropRect = null; // { x, y, width, height } in image pixel coordinates
+    let cropDragStart = null;
+    let activeSavedMapName = null;
+    let isLiveRosMap = false;
 
     const modeGoalBtn = document.getElementById("modeGoalBtn");
     const modeInitialPoseBtn = document.getElementById("modeInitialPoseBtn");
+    const modeCropBtn = document.getElementById("modeCropBtn");
+    const cropControls = document.getElementById("cropControls");
+    const cropInfo = document.getElementById("cropInfo");
+    const applyCropBtn = document.getElementById("applyCropBtn");
+    const saveCropAsBtn = document.getElementById("saveCropAsBtn");
+    const cancelCropBtn = document.getElementById("cancelCropBtn");
+    const mapSelect = document.getElementById("mapSelect");
+    const refreshMapsBtn = document.getElementById("refreshMapsBtn");
+    const deleteMapBtn = document.getElementById("deleteMapBtn");
+    const activeMapInfo = document.getElementById("activeMapInfo");
 
-    modeGoalBtn?.addEventListener("click", () => {
-        mapClickMode = "goal";
-        modeGoalBtn.style.background = "#2563eb";
-        modeGoalBtn.style.color = "white";
-        if (modeInitialPoseBtn) {
-            modeInitialPoseBtn.style.background = "#1e293b";
-            modeInitialPoseBtn.style.color = "#94a3b8";
+    function updateCropButtons() {
+        const valid = Boolean(cropRect && cropRect.width >= 5 && cropRect.height >= 5);
+        if (applyCropBtn) applyCropBtn.disabled = !valid;
+        if (saveCropAsBtn) saveCropAsBtn.disabled = !valid;
+        if (cropInfo) {
+            if (valid && latestMap?.info) {
+                const res = latestMap.info.resolution || 0.05;
+                cropInfo.textContent = `Selection: ${cropRect.width} × ${cropRect.height} px (${(cropRect.width * res).toFixed(2)}m × ${(cropRect.height * res).toFixed(2)}m) from (${cropRect.x}, ${cropRect.y})`;
+            } else {
+                cropInfo.textContent = "Drag a rectangle on the map to select the region to keep.";
+            }
         }
-    });
+    }
 
-    modeInitialPoseBtn?.addEventListener("click", () => {
-        mapClickMode = "initialpose";
-        modeInitialPoseBtn.style.background = "#059669";
-        modeInitialPoseBtn.style.color = "white";
+    function setMapMode(mode) {
+        mapClickMode = mode;
+        const inactiveBg = "#1e293b";
+        const inactiveFg = "#94a3b8";
+
         if (modeGoalBtn) {
-            modeGoalBtn.style.background = "#1e293b";
-            modeGoalBtn.style.color = "#94a3b8";
+            modeGoalBtn.style.background = mode === "goal" ? "#2563eb" : inactiveBg;
+            modeGoalBtn.style.color = mode === "goal" ? "white" : inactiveFg;
         }
-    });
+        if (modeInitialPoseBtn) {
+            modeInitialPoseBtn.style.background = mode === "initialpose" ? "#059669" : inactiveBg;
+            modeInitialPoseBtn.style.color = mode === "initialpose" ? "white" : inactiveFg;
+        }
+        if (modeCropBtn) {
+            modeCropBtn.style.background = mode === "crop" ? "#d97706" : inactiveBg;
+            modeCropBtn.style.color = mode === "crop" ? "white" : inactiveFg;
+        }
+        if (cropControls) {
+            cropControls.style.display = mode === "crop" ? "flex" : "none";
+        }
+        if (mode !== "crop") {
+            cropRect = null;
+            cropDragStart = null;
+            updateCropButtons();
+        }
+        if (latestMap) drawOccupancyMap();
+    }
+
+    modeGoalBtn?.addEventListener("click", () => setMapMode("goal"));
+    modeInitialPoseBtn?.addEventListener("click", () => setMapMode("initialpose"));
+    modeCropBtn?.addEventListener("click", () => setMapMode("crop"));
+    cancelCropBtn?.addEventListener("click", () => setMapMode("goal"));
 
     if (scanContainer) {
         scanContainer.innerHTML = "";
@@ -534,6 +575,32 @@
                 ctx.fillText(`FORKLIFT (${currentRobotPose.x.toFixed(2)}, ${currentRobotPose.y.toFixed(2)})`, rx + 14, ry - 14);
             }
 
+            // 5. Draw Crop Selection Overlay if in Crop Mode
+            if (mapClickMode === "crop" && cropRect && cropRect.width > 0 && cropRect.height > 0) {
+                const cx = drawX + cropRect.x * scale;
+                const cy = drawY + cropRect.y * scale;
+                const cw = cropRect.width * scale;
+                const ch = cropRect.height * scale;
+
+                ctx.save();
+                ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+                ctx.fillRect(drawX, drawY, drawWidth, cy - drawY);
+                ctx.fillRect(drawX, cy + ch, drawWidth, (drawY + drawHeight) - (cy + ch));
+                ctx.fillRect(drawX, cy, cx - drawX, ch);
+                ctx.fillRect(cx + cw, cy, (drawX + drawWidth) - (cx + cw), ch);
+
+                ctx.strokeStyle = "#f59e0b";
+                ctx.lineWidth = 2;
+                ctx.setLineDash([6, 4]);
+                ctx.strokeRect(cx, cy, cw, ch);
+                ctx.setLineDash([]);
+
+                ctx.fillStyle = "#fde68a";
+                ctx.font = "bold 12px sans-serif";
+                ctx.fillText(`${cropRect.width}×${cropRect.height} px`, cx + 6, Math.max(cy - 6, 16));
+                ctx.restore();
+            }
+
             // Header titles
             ctx.fillStyle = "#e2e8f0";
             ctx.font = "14px sans-serif";
@@ -541,9 +608,11 @@
             ctx.font = "12px sans-serif";
             ctx.fillStyle = "#94a3b8";
             ctx.fillText(
-                mapClickMode === "initialpose"
-                    ? "📍 Mode: Tap anywhere to set ROBOT INITIAL POSE (AMCL Relocalize)"
-                    : "🎯 Mode: Tap anywhere on the map to set AUTONOMOUS GOAL",
+                mapClickMode === "crop"
+                    ? "✂️ Mode: Drag a rectangle on the map to crop"
+                    : mapClickMode === "initialpose"
+                        ? "📍 Mode: Tap anywhere to set ROBOT INITIAL POSE (AMCL Relocalize)"
+                        : "🎯 Mode: Tap anywhere on the map to set AUTONOMOUS GOAL",
                 20, 45
             );
         }
@@ -553,8 +622,47 @@
             else drawScan();
         }
 
+        function clientToImagePixel(clientX, clientY) {
+            const rect = canvas.getBoundingClientRect();
+            const canvasX = (clientX - rect.left) * (canvas.width / rect.width);
+            const canvasY = (clientY - rect.top) * (canvas.height / rect.height);
+            const m = mapRenderMetrics;
+            const px = Math.max(0, Math.min(m.width, (canvasX - m.drawX) / m.scale));
+            const py = Math.max(0, Math.min(m.height, (canvasY - m.drawY) / m.scale));
+            return { px, py };
+        }
+
+        canvas.addEventListener("mousedown", event => {
+            if (mapClickMode !== "crop" || !mapRenderMetrics || !latestMap) return;
+            const pt = clientToImagePixel(event.clientX, event.clientY);
+            cropDragStart = pt;
+            cropRect = { x: Math.round(pt.px), y: Math.round(pt.py), width: 0, height: 0 };
+            updateCropButtons();
+            drawOccupancyMap();
+        });
+
+        canvas.addEventListener("mousemove", event => {
+            if (mapClickMode !== "crop" || !cropDragStart || !mapRenderMetrics || !latestMap) return;
+            const cur = clientToImagePixel(event.clientX, event.clientY);
+            const x = Math.round(Math.min(cropDragStart.px, cur.px));
+            const y = Math.round(Math.min(cropDragStart.py, cur.py));
+            const width = Math.round(Math.abs(cur.px - cropDragStart.px));
+            const height = Math.round(Math.abs(cur.py - cropDragStart.py));
+            cropRect = { x, y, width, height };
+            updateCropButtons();
+            drawOccupancyMap();
+        });
+
+        window.addEventListener("mouseup", () => {
+            if (cropDragStart) {
+                cropDragStart = null;
+                updateCropButtons();
+            }
+        });
+
         // Tap/click on map to choose autonomous destination or initial pose
         canvas.addEventListener("click", event => {
+            if (mapClickMode === "crop") return;
             if (!mapRenderMetrics || !latestMap) return;
 
             const rect = canvas.getBoundingClientRect();
@@ -640,6 +748,7 @@
         });
 
         mapTopic.subscribe(message => {
+            isLiveRosMap = true;
             latestMap = message;
             cachedOffscreenMap = buildOccupancyCache(message);
             refreshDisplay();
@@ -648,6 +757,39 @@
                 mapStatus.style.color = "#34d399";
             }
         });
+
+        window.__renderSavedMap = (mapData) => {
+            const img = new Image();
+            img.onload = () => {
+                const offscreen = document.createElement("canvas");
+                offscreen.width = mapData.info.width;
+                offscreen.height = mapData.info.height;
+                const offCtx = offscreen.getContext("2d");
+                offCtx.drawImage(img, 0, 0);
+
+                cachedOffscreenMap = offscreen;
+                latestMap = {
+                    info: {
+                        width: mapData.info.width,
+                        height: mapData.info.height,
+                        resolution: mapData.info.resolution,
+                        origin: {
+                            position: {
+                                x: mapData.info.origin.x,
+                                y: mapData.info.origin.y,
+                                z: 0
+                            }
+                        }
+                    }
+                };
+                drawOccupancyMap();
+                if (mapStatus) {
+                    mapStatus.textContent = `SAVED: ${mapData.name}`;
+                    mapStatus.style.color = "#38bdf8";
+                }
+            };
+            img.src = mapData.image_data_url;
+        };
 
         // AMCL Robot Pose Subscription (Primary Navigation Localization)
         const amclPoseTopic = new ROSLIB.Topic({
@@ -936,6 +1078,132 @@
         }
     }
 
+    async function loadSavedMapPreview(name) {
+        if (!name) return;
+        try {
+            const response = await fetch(`/api/maps/${encodeURIComponent(name)}/data`);
+            const result = await response.json();
+            if (!response.ok || !result.success) {
+                throw new Error(result.error || "Failed to load map");
+            }
+            activeSavedMapName = result.name;
+            if (activeMapInfo) {
+                activeMapInfo.textContent = `${result.info.width}×${result.info.height} px · ${result.info.resolution}m/px · origin (${result.info.origin.x.toFixed(2)}, ${result.info.origin.y.toFixed(2)})`;
+            }
+            if (typeof window.__renderSavedMap === "function") {
+                window.__renderSavedMap(result);
+            }
+        } catch (err) {
+            console.error("Load Map Error:", err);
+        }
+    }
+
+    async function refreshMapList(loadPreview = true) {
+        try {
+            const response = await fetch("/api/maps");
+            const result = await response.json();
+            if (!response.ok || !result.success || !mapSelect) return;
+
+            mapSelect.innerHTML = "";
+            if (!result.maps || result.maps.length === 0) {
+                const opt = document.createElement("option");
+                opt.value = "";
+                opt.textContent = "No saved maps yet";
+                mapSelect.appendChild(opt);
+                activeSavedMapName = null;
+                if (activeMapInfo) activeMapInfo.textContent = "";
+                return;
+            }
+
+            result.maps.forEach(m => {
+                const opt = document.createElement("option");
+                opt.value = m.name;
+                opt.textContent = `${m.name} (${m.width}×${m.height})`;
+                mapSelect.appendChild(opt);
+            });
+
+            const selected = result.active_map || result.maps[0].name;
+            mapSelect.value = selected;
+            activeSavedMapName = selected;
+
+            if (loadPreview && !isLiveRosMap && selected) {
+                await loadSavedMapPreview(selected);
+            }
+        } catch (err) {
+            console.error("Map list error:", err);
+        }
+    }
+
+    mapSelect?.addEventListener("change", async () => {
+        const name = mapSelect.value;
+        if (!name) return;
+        const res = await apiPost("/api/maps/select", { name });
+        if (res) {
+            isLiveRosMap = false;
+            cropRect = null;
+            updateCropButtons();
+            await loadSavedMapPreview(res.active_map);
+        }
+    });
+
+    refreshMapsBtn?.addEventListener("click", () => refreshMapList(true));
+
+    deleteMapBtn?.addEventListener("click", async () => {
+        const name = mapSelect?.value;
+        if (!name) return;
+        if (!confirm(`Delete saved map '${name}' (.pgm and .yaml)?`)) return;
+        try {
+            const response = await fetch(`/api/maps/${encodeURIComponent(name)}`, { method: "DELETE" });
+            const result = await response.json();
+            if (!response.ok || !result.success) {
+                throw new Error(result.error || "Delete failed");
+            }
+            isLiveRosMap = false;
+            await refreshMapList(true);
+        } catch (err) {
+            alert("Error: " + err.message);
+        }
+    });
+
+    async function submitCrop(saveAs = null) {
+        const targetName = activeSavedMapName || mapSelect?.value;
+        if (!targetName) {
+            alert("Please save or select a map first before cropping.");
+            return;
+        }
+        if (!cropRect || cropRect.width < 5 || cropRect.height < 5) {
+            alert("Please drag a valid crop region on the map.");
+            return;
+        }
+        const payload = {
+            name: targetName,
+            x: cropRect.x,
+            y: cropRect.y,
+            width: cropRect.width,
+            height: cropRect.height,
+        };
+        if (saveAs) payload.save_as = saveAs;
+
+        const res = await apiPost("/api/maps/crop", payload);
+        if (res) {
+            isLiveRosMap = false;
+            setMapMode("goal");
+            await refreshMapList(false);
+            if (mapSelect) mapSelect.value = res.name;
+            await loadSavedMapPreview(res.name);
+            alert(`Cropped '${res.name}' (${res.width}×${res.height}) and updated YAML origin to [${res.origin[0]}, ${res.origin[1]}].`);
+        }
+    }
+
+    applyCropBtn?.addEventListener("click", () => submitCrop(null));
+    saveCropAsBtn?.addEventListener("click", () => {
+        const current = activeSavedMapName || mapSelect?.value || "map";
+        const newName = prompt("Save cropped map as:", `${current}_cropped`);
+        if (newName && newName.trim()) {
+            submitCrop(newName.trim());
+        }
+    });
+
     document.getElementById("startMapping")?.addEventListener("click", async () => {
         const res = await apiPost("/api/mapping/start");
         if (res) alert("Mapping started: LiDAR, TF, Odometry, and SLAM Toolbox active.");
@@ -947,9 +1215,44 @@
     });
 
     document.getElementById("saveMap")?.addEventListener("click", async () => {
-        const res = await apiPost("/api/map/save");
-        if (res) alert("Map saved to:\n" + res.files.join("\n"));
+        const defaultName = `map_${new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "_")}`;
+        const rawName = prompt("Enter a name for this map:", defaultName);
+        if (rawName === null) return;
+
+        const name = rawName.trim() || defaultName;
+        try {
+            let response = await fetch("/api/map/save", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ name })
+            });
+            let result = await response.json();
+
+            if (response.status === 409 && result.exists) {
+                if (!confirm(`Map '${result.name}' already exists. Overwrite it?`)) return;
+                response = await fetch("/api/map/save", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ name: result.name, overwrite: true })
+                });
+                result = await response.json();
+            }
+
+            if (!response.ok || !result.success) {
+                throw new Error(result.error || "Failed to save map");
+            }
+
+            await refreshMapList(false);
+            if (mapSelect) mapSelect.value = result.name;
+            activeSavedMapName = result.name;
+            alert(`Map '${result.name}' saved to:\n` + result.files.join("\n"));
+        } catch (err) {
+            console.error("Save Map Error:", err);
+            alert("Error: " + err.message);
+        }
     });
+
+    refreshMapList(true);
 
     document.getElementById("startNav2")?.addEventListener("click", async () => {
         const res = await apiPost("/api/nav2/start");

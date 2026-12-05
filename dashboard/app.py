@@ -1,4 +1,7 @@
 import os
+import re
+import io
+import base64
 import signal
 import subprocess
 import threading
@@ -13,6 +16,8 @@ import collections
 from datetime import datetime
 from pathlib import Path
 
+import yaml
+from PIL import Image
 from flask import Flask, Response, jsonify, render_template, request
 
 try:
@@ -20,11 +25,14 @@ try:
     import numpy as np
 except ImportError:
     cv2 = None
+    
+PROJECT = Path(__file__).resolve().parent.parent
     np = None
 
 PROJECT = Path.home() / "Desktop" / "ForkliftRobot"
 LOG_DIR = PROJECT / "logs"
 MAP_DIR = PROJECT / "maps"
+ACTIVE_MAP_FILE = MAP_DIR / ".active_map"
 ROS_SETUP = "/opt/ros/jazzy/setup.bash"
 WS_SETUP = str(Path.home() / "ros2_ws" / "install" / "setup.bash")
 
@@ -145,6 +153,18 @@ def start_process(name):
             time.sleep(0.3)
         except Exception:
             pass
+        active_map = get_active_map_name()
+        if not active_map:
+            log_file.close()
+            raise RuntimeError("No saved map found in maps/. Please map and save a map first.")
+        map_yaml = MAP_DIR / f"{active_map}.yaml"
+        cmd = (
+            f"source {ROS_SETUP} && source {WS_SETUP} && "
+            f"exec ros2 launch nav2_bringup localization_launch.py "
+            f"map:={shlex.quote(str(map_yaml))} "
+            f"params_file:={PROJECT}/config/navigation/nav2_params.yaml "
+            "use_sim_time:=false"
+        )
     elif name == "rosbridge":
         # Free port 9090 from any lingering orphan instances to prevent [Errno 98] Address already in use
         try:
@@ -460,12 +480,157 @@ def mapping_stop():
         )
 
 
+def sanitize_map_name(raw_name):
+    """Sanitize a user-supplied map name into a safe filename stem."""
+    if not raw_name:
+        return ""
+    cleaned = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(raw_name).strip())
+    return cleaned.strip("_-")[:64]
+
+
+def resolve_map_files(name):
+    """Return (yaml_path, image_path, meta) for a saved map, or raise FileNotFoundError."""
+    safe = sanitize_map_name(name)
+    if not safe:
+        raise ValueError("Invalid map name")
+    yaml_path = MAP_DIR / f"{safe}.yaml"
+    if not yaml_path.exists():
+        raise FileNotFoundError(f"Map '{safe}' not found")
+    with open(yaml_path, "r", encoding="utf-8") as f:
+        meta = yaml.safe_load(f) or {}
+    img_rel = meta.get("image") or f"{safe}.pgm"
+    img_path = Path(img_rel)
+    if not img_path.is_absolute():
+        img_path = (yaml_path.parent / img_path).resolve()
+    if not img_path.exists():
+        raise FileNotFoundError(f"Map image '{img_path.name}' not found")
+    return yaml_path, img_path, meta
+
+
+def list_saved_maps():
+    """Return metadata for all saved maps in MAP_DIR, newest first."""
+    items = []
+    for yaml_path in MAP_DIR.glob("*.yaml"):
+        try:
+            with open(yaml_path, "r", encoding="utf-8") as f:
+                meta = yaml.safe_load(f) or {}
+            img_rel = meta.get("image") or f"{yaml_path.stem}.pgm"
+            img_path = Path(img_rel)
+            if not img_path.is_absolute():
+                img_path = (yaml_path.parent / img_path).resolve()
+            if not img_path.exists():
+                continue
+            with Image.open(img_path) as im:
+                width, height = im.size
+            items.append({
+                "name": yaml_path.stem,
+                "resolution": float(meta.get("resolution", 0.05)),
+                "origin": meta.get("origin", [0.0, 0.0, 0.0]),
+                "width": width,
+                "height": height,
+                "mtime": yaml_path.stat().st_mtime,
+            })
+        except Exception:
+            continue
+    items.sort(key=lambda m: m["mtime"], reverse=True)
+    return items
+
+
+def get_active_map_name():
+    """Return the currently selected map name, falling back to an existing map."""
+    if ACTIVE_MAP_FILE.exists():
+        candidate = sanitize_map_name(ACTIVE_MAP_FILE.read_text(encoding="utf-8").strip())
+        if candidate and (MAP_DIR / f"{candidate}.yaml").exists():
+            return candidate
+    if (MAP_DIR / "forklift_map.yaml").exists():
+        return "forklift_map"
+    saved = list_saved_maps()
+    return saved[0]["name"] if saved else None
+
+
+def set_active_map_name(name):
+    """Persist the active map name after verifying it exists."""
+    safe = sanitize_map_name(name)
+    resolve_map_files(safe)
+    ACTIVE_MAP_FILE.write_text(safe, encoding="utf-8")
+    return safe
+
+
+def crop_map_files(name, x, y, width, height, save_as=None):
+    """Crop a saved map PGM and update its YAML origin and image reference."""
+    yaml_path, img_path, meta = resolve_map_files(name)
+    with Image.open(img_path) as im:
+        orig_w, orig_h = im.size
+        x = int(round(x))
+        y = int(round(y))
+        width = int(round(width))
+        height = int(round(height))
+
+        if x < 0 or y < 0 or width < 5 or height < 5 or (x + width) > orig_w or (y + height) > orig_h:
+            raise ValueError(
+                f"Crop box ({x}, {y}, {width}x{height}) out of bounds for {orig_w}x{orig_h} map"
+            )
+
+        cropped = im.crop((x, y, x + width, y + height)).convert("L")
+
+    resolution = float(meta.get("resolution", 0.05))
+    origin = meta.get("origin", [0.0, 0.0, 0.0])
+    ox = float(origin[0])
+    oy = float(origin[1])
+    oyaw = float(origin[2]) if len(origin) > 2 else 0.0
+
+    # ROS map_server origin is the bottom-left pixel of the image; image (0,0) is top-left.
+    dx_m = x * resolution
+    dy_m = (orig_h - (y + height)) * resolution
+    new_ox = ox + dx_m * math.cos(oyaw) - dy_m * math.sin(oyaw)
+    new_oy = oy + dx_m * math.sin(oyaw) + dy_m * math.cos(oyaw)
+
+    target_name = sanitize_map_name(save_as) if save_as else sanitize_map_name(name)
+    if not target_name:
+        raise ValueError("Invalid target map name")
+
+    target_pgm = MAP_DIR / f"{target_name}.pgm"
+    target_yaml = MAP_DIR / f"{target_name}.yaml"
+
+    cropped.save(target_pgm)
+    meta["image"] = target_pgm.name
+    meta["origin"] = [round(new_ox, 6), round(new_oy, 6), oyaw]
+
+    with open(target_yaml, "w", encoding="utf-8") as f:
+        yaml.safe_dump(meta, f, sort_keys=False)
+
+    set_active_map_name(target_name)
+    return {
+        "name": target_name,
+        "width": width,
+        "height": height,
+        "resolution": resolution,
+        "origin": meta["origin"],
+    }
+
+
 @app.route("/api/map/save", methods=["POST"])
 def map_save():
-    output = MAP_DIR / "forklift_map"
+    data = request.get_json(silent=True) or {}
+    raw_name = data.get("name", "")
+    overwrite = bool(data.get("overwrite", False))
+
+    map_name = sanitize_map_name(raw_name)
+    if not map_name:
+        map_name = datetime.now().strftime("map_%Y%m%d_%H%M%S")
+
+    output = MAP_DIR / map_name
+    if (MAP_DIR / f"{map_name}.yaml").exists() and not overwrite:
+        return jsonify(
+            success=False,
+            exists=True,
+            name=map_name,
+            error=f"Map '{map_name}' already exists. Choose a different name or confirm overwrite.",
+        ), 409
+
     command = (
         f"source {ROS_SETUP} && source {WS_SETUP} && "
-        f"ros2 run nav2_map_server map_saver_cli -f {output}"
+        f"ros2 run nav2_map_server map_saver_cli -f {shlex.quote(str(output))}"
     )
 
     try:
@@ -483,9 +648,13 @@ def map_save():
                 error=(result.stderr or result.stdout)[-3000:],
             ), 500
 
+        set_active_map_name(map_name)
+
         return jsonify(
             success=True,
-            message="Map saved",
+            message=f"Map '{map_name}' saved",
+            name=map_name,
+            active_map=map_name,
             files=[
                 str(output) + ".yaml",
                 str(output) + ".pgm",
@@ -494,6 +663,93 @@ def map_save():
 
     except subprocess.TimeoutExpired:
         return jsonify(success=False, error="Map save timed out"), 504
+
+
+@app.route("/api/maps", methods=["GET"])
+def api_maps_list():
+    return jsonify(
+        success=True,
+        maps=list_saved_maps(),
+        active_map=get_active_map_name(),
+    )
+
+
+@app.route("/api/maps/select", methods=["POST"])
+def api_maps_select():
+    data = request.get_json(silent=True) or {}
+    name = data.get("name", "")
+    try:
+        active = set_active_map_name(name)
+        return jsonify(success=True, active_map=active)
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify(success=False, error=str(exc)), 404
+
+
+@app.route("/api/maps/<name>/data", methods=["GET"])
+def api_map_data(name):
+    try:
+        _, img_path, meta = resolve_map_files(name)
+        with Image.open(img_path) as im:
+            gray = im.convert("L")
+            width, height = gray.size
+            buf = io.BytesIO()
+            gray.save(buf, format="PNG")
+            img_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+
+        origin = meta.get("origin", [0.0, 0.0, 0.0])
+        return jsonify(
+            success=True,
+            name=sanitize_map_name(name),
+            image_data_url=f"data:image/png;base64,{img_b64}",
+            info={
+                "width": width,
+                "height": height,
+                "resolution": float(meta.get("resolution", 0.05)),
+                "origin": {
+                    "x": float(origin[0]),
+                    "y": float(origin[1]),
+                    "yaw": float(origin[2]) if len(origin) > 2 else 0.0,
+                },
+            },
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify(success=False, error=str(exc)), 404
+    except Exception as exc:
+        return jsonify(success=False, error=str(exc)), 500
+
+
+@app.route("/api/maps/crop", methods=["POST"])
+def api_maps_crop():
+    data = request.get_json(silent=True) or {}
+    try:
+        result = crop_map_files(
+            name=data.get("name", ""),
+            x=data.get("x", 0),
+            y=data.get("y", 0),
+            width=data.get("width", 0),
+            height=data.get("height", 0),
+            save_as=data.get("save_as"),
+        )
+        return jsonify(success=True, message=f"Map '{result['name']}' cropped and YAML updated", **result)
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify(success=False, error=str(exc)), 400
+    except Exception as exc:
+        return jsonify(success=False, error=str(exc)), 500
+
+
+@app.route("/api/maps/<name>", methods=["DELETE"])
+def api_maps_delete(name):
+    try:
+        yaml_path, img_path, _ = resolve_map_files(name)
+        safe = yaml_path.stem
+        yaml_path.unlink(missing_ok=True)
+        if img_path.parent == MAP_DIR:
+            img_path.unlink(missing_ok=True)
+        if ACTIVE_MAP_FILE.exists() and ACTIVE_MAP_FILE.read_text(encoding="utf-8").strip() == safe:
+            ACTIVE_MAP_FILE.unlink(missing_ok=True)
+        return jsonify(success=True, deleted=safe, active_map=get_active_map_name())
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify(success=False, error=str(exc)), 404
 
 
 # ---------------- System Logs Viewer API ----------------
