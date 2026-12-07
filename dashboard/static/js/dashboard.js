@@ -257,9 +257,12 @@
     const scanContainer = document.getElementById("mapView");
     let latestScanPoints = [];
     let latestMap = null;
-    let selectedGoal = null;
+    let selectedGoal = null;         // { x, y, yaw }
     let selectedInitialPose = null;
     let mapClickMode = "goal"; // "goal", "initialpose", or "crop"
+    let goalDragStart   = null;  // { cx, cy } canvas coords at mousedown
+    let goalDragCurrent = null;  // { cx, cy } canvas coords during drag
+    let goalDragActive  = false; // true once drag threshold (8 px) exceeded
     let mapRenderMetrics = null;
     let cachedOffscreenMap = null;
     let currentRobotPose = null;
@@ -427,6 +430,49 @@
             return offscreen;
         }
 
+        // Draw a goal arrow (circle + direction arrow) at canvas (gx, gy) with ROS yaw
+        function drawGoalArrow(ctx, gx, gy, yaw, color, label) {
+            const ARM = 32, HEAD = 10, HEAD_ANGLE = 0.42;
+            // canvas: +x right, +y down — ROS: +x right, +y up → flip y
+            const ex = gx + Math.cos(yaw) * ARM;
+            const ey = gy - Math.sin(yaw) * ARM;
+            const ang = Math.atan2(ey - gy, ex - gx);
+
+            ctx.save();
+            ctx.strokeStyle = color;
+            ctx.fillStyle = color;
+            ctx.lineWidth = 3;
+
+            // shaft
+            ctx.beginPath();
+            ctx.moveTo(gx, gy);
+            ctx.lineTo(ex, ey);
+            ctx.stroke();
+
+            // arrowhead
+            ctx.beginPath();
+            ctx.moveTo(ex, ey);
+            ctx.lineTo(ex - HEAD * Math.cos(ang - HEAD_ANGLE), ey - HEAD * Math.sin(ang - HEAD_ANGLE));
+            ctx.lineTo(ex - HEAD * Math.cos(ang + HEAD_ANGLE), ey - HEAD * Math.sin(ang + HEAD_ANGLE));
+            ctx.closePath();
+            ctx.fill();
+
+            // base circle
+            ctx.beginPath();
+            ctx.arc(gx, gy, 7, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.strokeStyle = "#ffffff";
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+
+            if (label) {
+                ctx.fillStyle = "#ffffff";
+                ctx.font = "bold 11px sans-serif";
+                ctx.fillText(label, gx + 12, gy - 10);
+            }
+            ctx.restore();
+        }
+
         function drawOccupancyMap() {
             if (!latestMap || !cachedOffscreenMap) return;
 
@@ -501,18 +547,19 @@
                 const goalGridY = (selectedGoal.y - info.origin.position.y) / info.resolution;
                 const gx = drawX + goalGridX * scale;
                 const gy = drawY + (height - 1 - goalGridY) * scale;
+                const yaw = selectedGoal.yaw || 0.0;
+                drawGoalArrow(ctx, gx, gy, yaw, "#fb7185",
+                    `GOAL ${(yaw * 180 / Math.PI).toFixed(0)}°`);
+            }
 
-                ctx.fillStyle = "#fb7185";
-                ctx.beginPath();
-                ctx.arc(gx, gy, 8, 0, Math.PI * 2);
-                ctx.fill();
-                ctx.strokeStyle = "#ffffff";
-                ctx.lineWidth = 2;
-                ctx.stroke();
-
-                ctx.fillStyle = "#ffffff";
-                ctx.font = "bold 11px sans-serif";
-                ctx.fillText("GOAL", gx + 12, gy + 4);
+            // Live drag arrow preview (before mouseup)
+            if (goalDragActive && goalDragStart && goalDragCurrent &&
+                    mapClickMode !== "crop" && mapClickMode !== "initialpose") {
+                const dx = goalDragCurrent.cx - goalDragStart.cx;
+                const dy = goalDragCurrent.cy - goalDragStart.cy;
+                const previewYaw = Math.atan2(-dy, dx);
+                drawGoalArrow(ctx, goalDragStart.cx, goalDragStart.cy,
+                    previewYaw, "rgba(251,113,133,0.55)", null);
             }
 
             // 3b. Draw Selected Initial Pose marker if set
@@ -611,8 +658,8 @@
                 mapClickMode === "crop"
                     ? "✂️ Mode: Drag a rectangle on the map to crop"
                     : mapClickMode === "initialpose"
-                        ? "📍 Mode: Tap anywhere to set ROBOT INITIAL POSE (AMCL Relocalize)"
-                        : "🎯 Mode: Tap anywhere on the map to set AUTONOMOUS GOAL",
+                        ? "📍 Mode: Click & drag to set ROBOT INITIAL POSE + heading (AMCL Relocalize)"
+                        : "🎯 Mode: Click & drag to set AUTONOMOUS GOAL — drag direction = final heading",
                 20, 45
             );
         }
@@ -633,82 +680,113 @@
         }
 
         canvas.addEventListener("mousedown", event => {
-            if (mapClickMode !== "crop" || !mapRenderMetrics || !latestMap) return;
-            const pt = clientToImagePixel(event.clientX, event.clientY);
-            cropDragStart = pt;
-            cropRect = { x: Math.round(pt.px), y: Math.round(pt.py), width: 0, height: 0 };
-            updateCropButtons();
-            drawOccupancyMap();
+            const rect = canvas.getBoundingClientRect();
+            const cx = (event.clientX - rect.left) * (canvas.width / rect.width);
+            const cy = (event.clientY - rect.top) * (canvas.height / rect.height);
+
+            if (mapClickMode === "crop") {
+                if (!mapRenderMetrics || !latestMap) return;
+                const pt = clientToImagePixel(event.clientX, event.clientY);
+                cropDragStart = pt;
+                cropRect = { x: Math.round(pt.px), y: Math.round(pt.py), width: 0, height: 0 };
+                updateCropButtons();
+                drawOccupancyMap();
+            } else {
+                // goal / initialpose: start potential drag for orientation
+                goalDragStart   = { cx, cy };
+                goalDragCurrent = { cx, cy };
+                goalDragActive  = false;
+            }
         });
 
         canvas.addEventListener("mousemove", event => {
-            if (mapClickMode !== "crop" || !cropDragStart || !mapRenderMetrics || !latestMap) return;
-            const cur = clientToImagePixel(event.clientX, event.clientY);
-            const x = Math.round(Math.min(cropDragStart.px, cur.px));
-            const y = Math.round(Math.min(cropDragStart.py, cur.py));
-            const width = Math.round(Math.abs(cur.px - cropDragStart.px));
-            const height = Math.round(Math.abs(cur.py - cropDragStart.py));
-            cropRect = { x, y, width, height };
-            updateCropButtons();
-            drawOccupancyMap();
+            const rect = canvas.getBoundingClientRect();
+            const cx = (event.clientX - rect.left) * (canvas.width / rect.width);
+            const cy = (event.clientY - rect.top) * (canvas.height / rect.height);
+
+            if (mapClickMode === "crop") {
+                if (!cropDragStart || !mapRenderMetrics || !latestMap) return;
+                const cur = clientToImagePixel(event.clientX, event.clientY);
+                const x = Math.round(Math.min(cropDragStart.px, cur.px));
+                const y = Math.round(Math.min(cropDragStart.py, cur.py));
+                const width  = Math.round(Math.abs(cur.px - cropDragStart.px));
+                const height = Math.round(Math.abs(cur.py - cropDragStart.py));
+                cropRect = { x, y, width, height };
+                updateCropButtons();
+                drawOccupancyMap();
+            } else if (goalDragStart) {
+                const dx = cx - goalDragStart.cx;
+                const dy = cy - goalDragStart.cy;
+                if (Math.hypot(dx, dy) > 8) {
+                    goalDragActive  = true;
+                    goalDragCurrent = { cx, cy };
+                    refreshDisplay();
+                }
+            }
         });
 
-        window.addEventListener("mouseup", () => {
+        window.addEventListener("mouseup", event => {
             if (cropDragStart) {
                 cropDragStart = null;
                 updateCropButtons();
-            }
-        });
-
-        // Tap/click on map to choose autonomous destination or initial pose
-        canvas.addEventListener("click", event => {
-            if (mapClickMode === "crop") return;
-            if (!mapRenderMetrics || !latestMap) return;
-
-            const rect = canvas.getBoundingClientRect();
-            const clickX = (event.clientX - rect.left) * (canvas.width / rect.width);
-            const clickY = (event.clientY - rect.top) * (canvas.height / rect.height);
-
-            const m = mapRenderMetrics;
-            if (clickX < m.drawX || clickX > m.drawX + m.drawWidth ||
-                clickY < m.drawY || clickY > m.drawY + m.drawHeight) {
                 return;
             }
 
-            const pixelX = (clickX - m.drawX) / m.scale;
-            const pixelY = (clickY - m.drawY) / m.scale;
+            if (!goalDragStart) return;
+            const start   = goalDragStart;
+            const current = goalDragCurrent;
+            const wasDrag = goalDragActive;
+            goalDragStart   = null;
+            goalDragCurrent = null;
+            goalDragActive  = false;
 
-            const gridX = pixelX;
-            const gridY = m.height - 1 - pixelY;
+            if (!mapRenderMetrics || !latestMap) return;
+            const m = mapRenderMetrics;
 
-            const worldX = m.info.origin.position.x + gridX * m.info.resolution;
-            const worldY = m.info.origin.position.y + gridY * m.info.resolution;
+            // Guard: ignore clicks outside the map image area
+            if (start.cx < m.drawX || start.cx > m.drawX + m.drawWidth ||
+                    start.cy < m.drawY || start.cy > m.drawY + m.drawHeight) return;
+
+            const pixelX = (start.cx - m.drawX) / m.scale;
+            const pixelY = (start.cy - m.drawY) / m.scale;
+            const worldX = m.info.origin.position.x + pixelX * m.info.resolution;
+            const worldY = m.info.origin.position.y + (m.height - 1 - pixelY) * m.info.resolution;
+
+            // Yaw: computed from drag direction, or from text field on a bare click
+            let yaw;
+            if (wasDrag) {
+                // canvas +y = screen down = ROS -y, so flip dy
+                yaw = Math.atan2(-(current.cy - start.cy), current.cx - start.cx);
+            } else {
+                const fieldId = mapClickMode === "initialpose" ? "init-yaw" : "nav-yaw";
+                yaw = parseFloat(document.getElementById(fieldId)?.value) || 0.0;
+            }
 
             if (mapClickMode === "initialpose") {
                 selectedInitialPose = { x: worldX, y: worldY };
-                const initX = document.getElementById("init-x");
-                const initY = document.getElementById("init-y");
+                const initX   = document.getElementById("init-x");
+                const initY   = document.getElementById("init-y");
                 const initYaw = document.getElementById("init-yaw");
-                if (initX) initX.value = worldX.toFixed(2);
-                if (initY) initY.value = worldY.toFixed(2);
-                const yaw = parseFloat(initYaw?.value) || 0.0;
+                if (initX)   initX.value   = worldX.toFixed(2);
+                if (initY)   initY.value   = worldY.toFixed(2);
+                if (initYaw) initYaw.value = yaw.toFixed(2);
                 publishInitialPose(worldX, worldY, yaw);
             } else {
-                selectedGoal = { x: worldX, y: worldY };
-
-                // Update input fields
-                const navX = document.getElementById("nav-x");
-                const navY = document.getElementById("nav-y");
-                if (navX) navX.value = worldX.toFixed(2);
-                if (navY) navY.value = worldY.toFixed(2);
-
+                selectedGoal = { x: worldX, y: worldY, yaw };
+                const navX   = document.getElementById("nav-x");
+                const navY   = document.getElementById("nav-y");
+                const navYaw = document.getElementById("nav-yaw");
+                if (navX)   navX.value   = worldX.toFixed(2);
+                if (navY)   navY.value   = worldY.toFixed(2);
+                if (navYaw) navYaw.value = yaw.toFixed(2);
                 if (navGoalStatus) {
-                    navGoalStatus.textContent = `TARGET: (${worldX.toFixed(1)}, ${worldY.toFixed(1)})`;
+                    const deg = (yaw * 180 / Math.PI).toFixed(0);
+                    navGoalStatus.textContent =
+                        `TARGET: (${worldX.toFixed(1)}, ${worldY.toFixed(1)}) → ${deg}°`;
                     navGoalStatus.style.color = "#38bdf8";
                 }
             }
-
-            drawOccupancyMap();
+            refreshDisplay();
         });
 
         // -----------------------------------------------------------------------
