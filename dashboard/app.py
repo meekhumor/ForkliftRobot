@@ -1642,8 +1642,10 @@ class ArucoApproach:
                     time.sleep(max(0.0, self.TICK_S - (time.time() - tick_start)))
                     continue
 
-                # Marker found — reset search state
+                # Marker found — reset search state; flip direction so next
+                # scan starts the opposite way (prevents always scanning right)
                 search_elapsed   = 0.0
+                scan_dir        *= -1
                 scan_phase_start = None
 
                 det = detections[0]  # nearest marker
