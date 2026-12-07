@@ -75,9 +75,9 @@
       <div class="speed-section">
         <div class="speed-header">
           <span>DRIVE MOTOR SPEED (PWM)</span>
-          <strong id="speedValue">120</strong>
+          <strong id="speedValue">70</strong>
         </div>
-        <input class="speed-slider" id="speed" type="range" min="60" max="255" value="120">
+        <input class="speed-slider" id="speed" type="range" min="40" max="255" value="70">
       </div>
 
       <!-- FORKLIFT MECHANISM -->
@@ -93,6 +93,14 @@
         <button class="lift-btn" data-lift="DOWN">
           <span class="arrow">⬇</span>LOWER FORK
         </button>
+      </div>
+
+      <div class="speed-section" style="margin-top: 10px;">
+        <div class="speed-header">
+          <span>FORK LIFT SPEED (PWM)</span>
+          <strong id="forkSpeedValue">140</strong>
+        </div>
+        <input class="speed-slider" id="forkSpeed" type="range" min="40" max="255" value="140">
       </div>
 
       <button class="estop-btn" id="emergency">EMERGENCY STOP · ALL MOTORS</button>

@@ -287,7 +287,7 @@ def nuclear_cleanup():
 
 # ---------------- ESP32 Communication Helpers ----------------
 
-def send_esp32_cmd(action, speed=120, timeout=0.5):
+def send_esp32_cmd(action, speed=70, timeout=0.5):
     """Send manual movement / lift action to the ESP32."""
     url = f"http://{esp32_config['ip']}:{esp32_config['port']}/cmd?a={urllib.parse.quote(str(action))}&s={int(speed)}"
     try:

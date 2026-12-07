@@ -261,7 +261,7 @@ void handleCmd() {
   }
 
   String action = server.arg("a");
-  int speed = server.hasArg("s") ? server.arg("s").toInt() : 120;
+  int speed = server.hasArg("s") ? server.arg("s").toInt() : 70;
   speed = constrain(speed, 0, 255);
 
   lastCommand = millis();
@@ -413,11 +413,12 @@ void loop() {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
 
-  // Failsafe watchdog: If Jetson stops refreshing commands, stop all motors immediately
+  // Failsafe watchdog: If Jetson stops refreshing commands, ramp all motors to zero
+  // (graceful deceleration on WiFi drop; hardStopAll is reserved for explicit E-STOP)
   if ((driveActive || liftActive) && (millis() - lastCommand > FAILSAFE_MS)) {
-    hardStopAll();
+    stopAll();
     driveActive = false;
     liftActive = false;
-    Serial.println("WATCHDOG FAILSAFE: command timeout, all motors stopped.");
+    Serial.println("WATCHDOG FAILSAFE: command timeout, ramping motors to stop.");
   }
 }

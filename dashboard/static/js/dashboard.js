@@ -62,9 +62,12 @@
     // ---------------------------------------------------------------------------
     // 2. Manual RC Motor & Forklift Controls (Communicating with ESP32 via Jetson)
     // ---------------------------------------------------------------------------
-    const speedEl = document.getElementById("speed");
-    const speedValue = document.getElementById("speedValue");
-    let speed = Number(speedEl ? speedEl.value : 120);
+    const speedEl      = document.getElementById("speed");
+    const speedValue   = document.getElementById("speedValue");
+    const forkSpeedEl  = document.getElementById("forkSpeed");
+    const forkSpeedVal = document.getElementById("forkSpeedValue");
+    let speed     = Number(speedEl     ? speedEl.value     : 70);
+    let forkSpeed = Number(forkSpeedEl ? forkSpeedEl.value : 140);
     let driveAction = null;
     let liftAction = null;
     let lastMotorSend = 0;
@@ -74,13 +77,23 @@
             speed = Number(speedEl.value);
             speedValue.textContent = speed;
             if (driveAction) sendMotor(driveAction);
+        });
+    }
+
+    if (forkSpeedEl && forkSpeedVal) {
+        forkSpeedEl.addEventListener("input", () => {
+            forkSpeed = Number(forkSpeedEl.value);
+            forkSpeedVal.textContent = forkSpeed;
             if (liftAction) sendMotor(liftAction);
         });
     }
 
+    const LIFT_ACTIONS = new Set(["UP", "DOWN"]);
+
     function sendMotor(action) {
         lastMotorSend = Date.now();
-        const url = `/api/motor?a=${encodeURIComponent(action)}&s=${speed}`;
+        const s = LIFT_ACTIONS.has(action) ? forkSpeed : speed;
+        const url = `/api/motor?a=${encodeURIComponent(action)}&s=${s}`;
         fetch(url, { cache: "no-store" })
             .then(res => res.json())
             .then(data => {
