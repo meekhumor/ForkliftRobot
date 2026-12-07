@@ -1597,9 +1597,14 @@ class ArucoApproach:
         send_esp32_drive(0, 0)
 
     def _loop(self):
-        search_elapsed  = 0.0
-        scan_dir        = 1       # +1 = right, -1 = left
-        scan_phase_start = None   # set when scan oscillation begins
+        # Sweep sequence: right → center → left → center (one full sweep).
+        # Repeated twice = 8 half-steps.  After both sweeps, stop with FAILED.
+        SCAN_DIRS  = [1, -1, -1, 1,   1, -1, -1, 1]   # 2 × (R · L ·)
+        SCAN_LABEL = ["→ right", "· center", "← left", "· center"] * 2
+
+        search_elapsed   = 0.0
+        scan_step        = 0
+        scan_phase_start = None
 
         try:
             while True:
@@ -1622,16 +1627,25 @@ class ArucoApproach:
                     search_elapsed += self.TICK_S
 
                     if search_elapsed >= self.SCAN_WAIT_S:
-                        # Oscillate left-right to find the marker
                         if scan_phase_start is None:
                             scan_phase_start = tick_start
+
+                        # Advance to next half-step when this one expires
                         if tick_start - scan_phase_start >= self.SCAN_SWEEP_S:
-                            scan_dir *= -1
+                            scan_step       += 1
                             scan_phase_start = tick_start
-                        turn = self.SCAN_SPEED * scan_dir
+
+                        if scan_step >= len(SCAN_DIRS):
+                            send_esp32_drive(0, 0)
+                            with self.lock:
+                                self.state   = "FAILED"
+                                self.message = "Marker not found after 2 sweeps — stopped"
+                            break
+
+                        turn = self.SCAN_SPEED * SCAN_DIRS[scan_step]
                         send_esp32_drive(turn, -turn)
-                        arrow = "→" if scan_dir > 0 else "←"
-                        msg = f"Scanning {arrow} for marker"
+                        sweep_num = scan_step // 4 + 1
+                        msg = f"Sweep {sweep_num}/2 {SCAN_LABEL[scan_step]}"
                     else:
                         send_esp32_drive(0, 0)
                         msg = f"No marker — scanning in {self.SCAN_WAIT_S - search_elapsed:.1f}s"
@@ -1642,10 +1656,9 @@ class ArucoApproach:
                     time.sleep(max(0.0, self.TICK_S - (time.time() - tick_start)))
                     continue
 
-                # Marker found — reset search state; flip direction so next
-                # scan starts the opposite way (prevents always scanning right)
+                # Marker found — reset search state for next loss
                 search_elapsed   = 0.0
-                scan_dir        *= -1
+                scan_step        = 0
                 scan_phase_start = None
 
                 det = detections[0]  # nearest marker
