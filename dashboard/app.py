@@ -47,7 +47,8 @@ esp32_config = {
     "port": int(os.environ.get("ESP32_PORT", 80)),
     "online": False,
     "last_check": 0,
-    "telemetry": {}
+    "telemetry": {},
+    "fail_streak": 0,   # consecutive poll failures before flipping offline
 }
 
 # Fixed ROS processes
@@ -286,34 +287,39 @@ def nuclear_cleanup():
 
 # ---------------- ESP32 Communication Helpers ----------------
 
-def send_esp32_cmd(action, speed=120, timeout=0.35):
+def send_esp32_cmd(action, speed=120, timeout=0.5):
     """Send manual movement / lift action to the ESP32."""
     url = f"http://{esp32_config['ip']}:{esp32_config['port']}/cmd?a={urllib.parse.quote(str(action))}&s={int(speed)}"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "JetsonDashboard/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            # Motor commands confirm online; don't flip offline on a single miss
             esp32_config["online"] = True
+            esp32_config["fail_streak"] = 0
             return True, resp.read().decode("utf-8", errors="ignore")
     except Exception as e:
-        esp32_config["online"] = False
         return False, str(e)
 
 
-def send_esp32_drive(left, right, timeout=0.35):
+def send_esp32_drive(left, right, timeout=0.5):
     """Send continuous left/right speed to the ESP32."""
     url = f"http://{esp32_config['ip']}:{esp32_config['port']}/drive?l={int(left)}&r={int(right)}"
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "JetsonDashboard/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             esp32_config["online"] = True
+            esp32_config["fail_streak"] = 0
             return True, resp.read().decode("utf-8", errors="ignore")
     except Exception as e:
-        esp32_config["online"] = False
         return False, str(e)
 
 
-def poll_esp32_status(timeout=0.4):
-    """Check ESP32 connection and retrieve telemetry."""
+def poll_esp32_status(timeout=1.2):
+    """Check ESP32 connection and retrieve telemetry.
+
+    Requires 3 consecutive failures before flipping online → False so that
+    transient WiFi jitter (phone hotspot) does not cause visible flicker.
+    """
     now = time.time()
     if now - esp32_config["last_check"] < 2.0:
         return esp32_config["online"]
@@ -325,10 +331,13 @@ def poll_esp32_status(timeout=0.4):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
             esp32_config["online"] = True
+            esp32_config["fail_streak"] = 0
             esp32_config["telemetry"] = data
             return True
     except Exception:
-        esp32_config["online"] = False
+        esp32_config["fail_streak"] += 1
+        if esp32_config["fail_streak"] >= 3:
+            esp32_config["online"] = False
         return False
 
 
