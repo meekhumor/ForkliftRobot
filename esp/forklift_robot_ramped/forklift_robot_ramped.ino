@@ -220,7 +220,7 @@ void stopAll() {
 }
 
 // ---------------- Safety Watchdog ----------------
-const unsigned long FAILSAFE_MS = 500;
+const unsigned long FAILSAFE_MS = 800;
 unsigned long lastCommand = 0;
 bool driveActive = false;
 bool liftActive = false;

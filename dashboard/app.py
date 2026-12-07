@@ -287,10 +287,6 @@ def nuclear_cleanup():
 
 # ---------------- ESP32 Communication Helpers ----------------
 
-# Only one motor command in-flight at a time; stops always get through.
-_esp32_slot = threading.Semaphore(1)
-# Actions that must never be dropped even if another send is in progress
-_STOP_ACTIONS = frozenset({"S", "LS", "X"})
 
 
 def send_esp32_cmd(action, speed=70, timeout=0.5):
@@ -436,26 +432,16 @@ def api_motor():
     if not action and (left is None or right is None):
         return jsonify(success=False, error="Missing action 'a' or drive values 'l','r'"), 400
 
-    # Capture for closure
     _action = str(action) if action else None
     _speed  = int(speed)
     _left   = int(float(left))  if left  is not None else None
     _right  = int(float(right)) if right is not None else None
-    is_stop = _action in _STOP_ACTIONS or (_left == 0 and _right == 0)
 
     def _fire():
-        # Stops wait up to 0.6 s to acquire the slot (must not be dropped).
-        # Movement commands skip if another send is already in progress.
-        acquired = _esp32_slot.acquire(blocking=is_stop, timeout=0.6)
-        if not acquired:
-            return
-        try:
-            if _left is not None and _right is not None:
-                send_esp32_drive(_left, _right)
-            elif _action:
-                send_esp32_cmd(_action, _speed)
-        finally:
-            _esp32_slot.release()
+        if _left is not None and _right is not None:
+            send_esp32_drive(_left, _right)
+        elif _action:
+            send_esp32_cmd(_action, _speed)
 
     threading.Thread(target=_fire, daemon=True).start()
     return jsonify(success=True, message="dispatched")
@@ -1568,6 +1554,9 @@ class ArucoApproach:
     DRIVE_SPEED       = 90     # PWM for forward approach
     SLOW_SPEED        = 55     # PWM when < SLOW_CM from target
     SLOW_CM           = 40.0   # distance at which we slow down
+    SCAN_SPEED        = 45     # PWM for left-right search rotation
+    SCAN_WAIT_S       = 1.5    # seconds of no detection before scanning
+    SCAN_SWEEP_S      = 1.2    # seconds to rotate each direction
 
     def __init__(self, camera):
         self.camera = camera
@@ -1608,6 +1597,10 @@ class ArucoApproach:
         send_esp32_drive(0, 0)
 
     def _loop(self):
+        search_elapsed  = 0.0
+        scan_dir        = 1       # +1 = right, -1 = left
+        scan_phase_start = None   # set when scan oscillation begins
+
         try:
             while True:
                 tick_start = time.time()
@@ -1626,12 +1619,32 @@ class ArucoApproach:
                     self.camera.start()
 
                 if not fresh or not detections:
-                    send_esp32_drive(0, 0)
+                    search_elapsed += self.TICK_S
+
+                    if search_elapsed >= self.SCAN_WAIT_S:
+                        # Oscillate left-right to find the marker
+                        if scan_phase_start is None:
+                            scan_phase_start = tick_start
+                        if tick_start - scan_phase_start >= self.SCAN_SWEEP_S:
+                            scan_dir *= -1
+                            scan_phase_start = tick_start
+                        turn = self.SCAN_SPEED * scan_dir
+                        send_esp32_drive(turn, -turn)
+                        arrow = "→" if scan_dir > 0 else "←"
+                        msg = f"Scanning {arrow} for marker"
+                    else:
+                        send_esp32_drive(0, 0)
+                        msg = f"No marker — scanning in {self.SCAN_WAIT_S - search_elapsed:.1f}s"
+
                     with self.lock:
                         self.state = "SEARCHING"
-                        self.message = "No marker — waiting"
+                        self.message = msg
                     time.sleep(max(0.0, self.TICK_S - (time.time() - tick_start)))
                     continue
+
+                # Marker found — reset search state
+                search_elapsed   = 0.0
+                scan_phase_start = None
 
                 det = detections[0]  # nearest marker
                 bearing   = float(det.get("bearing_deg") or 0.0)
