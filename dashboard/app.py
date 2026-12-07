@@ -899,21 +899,39 @@ class CSICameraManager:
             "appsink max-buffers=1 drop=true sync=false"
         )
 
+    @staticmethod
+    def _probe_cap(cap, timeout=3.0):
+        """Return True if cap produces a real frame within timeout seconds.
+
+        nvarguscamerasrc returns isOpened()=True even when nvargus-daemon is
+        down, but cap.read() then blocks forever — this probe catches that.
+        """
+        result = [False]
+
+        def _read():
+            ret, frame = cap.read()
+            result[0] = ret and frame is not None
+
+        t = threading.Thread(target=_read, daemon=True)
+        t.start()
+        t.join(timeout=timeout)
+        return result[0]
+
     def _open_capture(self, sensor_id: int):
         if cv2 is None:
             self.error = "OpenCV (cv2) is not installed in Python environment"
             return None
 
-        # 1. Try Jetson GStreamer CSI pipeline
+        # 1. Try Jetson GStreamer CSI pipeline (requires nvargus-daemon)
         cap = cv2.VideoCapture(self._csi_pipeline(sensor_id), cv2.CAP_GSTREAMER)
-        if cap.isOpened():
+        if cap.isOpened() and self._probe_cap(cap, timeout=3.0):
             self.error = None
             return cap
         cap.release()
 
         # 2. Fallback to standard V4L2 device index
         cap = cv2.VideoCapture(sensor_id)
-        if cap.isOpened():
+        if cap.isOpened() and self._probe_cap(cap, timeout=3.0):
             self.error = None
             return cap
         cap.release()
