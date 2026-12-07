@@ -318,6 +318,42 @@
       </div>
     </section>
 
+    <!-- PANEL: ARUCO AUTO-APPROACH -->
+    <section class="panel" id="approachPanel">
+      <div class="panel-heading">
+        <div>
+          <h2>ArUco Auto-Approach</h2>
+          <p>Align to marker and drive to target distance</p>
+        </div>
+        <span class="tag" id="approachStateTag" style="background:#1e293b;color:#94a3b8;">IDLE</span>
+      </div>
+
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+        <label style="font-size:12px;color:var(--muted);">Stop distance (cm):</label>
+        <input id="approachStopCm" type="number" min="5" max="200" step="1" value="15"
+               style="width:80px;padding:5px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:13px;">
+        <button id="approachStartBtn" class="button" style="padding:6px 18px;font-size:13px;background:#059669;color:white;">▶ Start</button>
+        <button id="approachStopBtn"  class="button" style="padding:6px 18px;font-size:13px;background:#7f1d1d;color:#fecaca;" disabled>■ Stop</button>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:10px;">
+        <div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:10px;">
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Phase</div>
+          <div id="approachPhase" style="font-weight:600;font-size:14px;">—</div>
+        </div>
+        <div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:10px;">
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Distance</div>
+          <div id="approachDist" style="font-weight:600;font-size:14px;">— cm</div>
+        </div>
+        <div style="background:#0f172a;border:1px solid #1e293b;border-radius:8px;padding:10px;">
+          <div style="font-size:11px;color:var(--muted);margin-bottom:4px;">Bearing</div>
+          <div id="approachBearing" style="font-weight:600;font-size:14px;">—°</div>
+        </div>
+      </div>
+
+      <div id="approachMsg" style="font-size:12px;color:var(--muted);min-height:18px;"></div>
+    </section>
+
     <!-- PANEL 5: DETECTED BOXES -->
     <section class="panel">
       <div class="panel-heading">

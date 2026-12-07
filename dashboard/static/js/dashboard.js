@@ -1596,4 +1596,77 @@
     });
 
     console.log("Unified Forklift Robot Control Center script initialized.");
+
+    // -------------------------------------------------------------------------
+    // ArUco Auto-Approach
+    // -------------------------------------------------------------------------
+    const approachStartBtn  = document.getElementById("approachStartBtn");
+    const approachStopBtn   = document.getElementById("approachStopBtn");
+    const approachStateTag  = document.getElementById("approachStateTag");
+    const approachPhaseEl   = document.getElementById("approachPhase");
+    const approachDistEl    = document.getElementById("approachDist");
+    const approachBearingEl = document.getElementById("approachBearing");
+    const approachMsgEl     = document.getElementById("approachMsg");
+
+    const STATE_COLORS = {
+        IDLE:        { bg: "#1e293b", fg: "#94a3b8" },
+        SEARCHING:   { bg: "#78350f", fg: "#fcd34d" },
+        ALIGNING:    { bg: "#1e3a8a", fg: "#93c5fd" },
+        APPROACHING: { bg: "#064e3b", fg: "#6ee7b7" },
+        DONE:        { bg: "#064e3b", fg: "#6ee7b7" },
+        STOPPED:     { bg: "#1e293b", fg: "#94a3b8" },
+        FAILED:      { bg: "#7f1d1d", fg: "#fecaca" },
+    };
+
+    function updateApproachUI(d) {
+        const state   = (d.state || "IDLE").toUpperCase();
+        const running = !!d.running;
+        const colors  = STATE_COLORS[state] || STATE_COLORS.IDLE;
+
+        if (approachStateTag) {
+            approachStateTag.textContent = state;
+            approachStateTag.style.background = colors.bg;
+            approachStateTag.style.color = colors.fg;
+        }
+        if (approachPhaseEl)   approachPhaseEl.textContent   = state;
+        if (approachDistEl)    approachDistEl.textContent    = d.forward_cm != null ? `${d.forward_cm.toFixed(0)} cm` : "— cm";
+        if (approachBearingEl) approachBearingEl.textContent = d.bearing_deg != null ? `${d.bearing_deg > 0 ? "+" : ""}${d.bearing_deg.toFixed(1)}°` : "—°";
+        if (approachMsgEl)     approachMsgEl.textContent     = d.message || "";
+
+        if (approachStartBtn) approachStartBtn.disabled = running;
+        if (approachStopBtn)  approachStopBtn.disabled  = !running;
+    }
+
+    approachStartBtn?.addEventListener("click", async () => {
+        const stopCm = parseFloat(document.getElementById("approachStopCm")?.value) || 15;
+        try {
+            const resp = await fetch("/api/approach/start", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ stop_cm: stopCm }),
+            });
+            updateApproachUI(await resp.json());
+        } catch (e) {
+            if (approachMsgEl) approachMsgEl.textContent = `Error: ${e}`;
+        }
+    });
+
+    approachStopBtn?.addEventListener("click", async () => {
+        try {
+            const resp = await fetch("/api/approach/stop", { method: "POST" });
+            updateApproachUI(await resp.json());
+        } catch (e) {}
+    });
+
+    // Poll approach status at 5 Hz while running, 1 Hz otherwise
+    let approachRunning = false;
+    setInterval(async () => {
+        try {
+            const resp = await fetch("/api/approach/status");
+            const d = await resp.json();
+            updateApproachUI(d);
+            approachRunning = !!d.running;
+        } catch (_) {}
+    }, 200);
+
 })();

@@ -421,6 +421,9 @@ def api_motor():
 @app.route("/api/estop", methods=["POST"])
 def api_estop():
     """Emergency Stop: immediately halts all ESP32 motors and stops ROS movement."""
+    # 0. Abort auto-approach (defined later; forward ref is fine at call time)
+    aruco_approach.stop("EMERGENCY STOP")
+
     # 1. Direct hardware stop on ESP32
     ok, msg = send_esp32_cmd("X")
 
@@ -1498,6 +1501,184 @@ def api_camera_select():
         csi_camera.start(sensor_id=sensor)
 
     return jsonify(success=True, **csi_camera.get_status())
+
+
+# ---------------- ArUco Auto-Approach ----------------
+
+class ArucoApproach:
+    """Aligns the forklift to face the nearest ArUco marker then drives forward
+    until it is within stop_cm of the marker.
+
+    Phases:
+      ALIGNING   – bearing outside threshold → rotate in place
+      APPROACHING – bearing OK → drive forward (slow close to target)
+      SEARCHING  – no detection → hold still, keep trying
+      DONE       – within stop_cm → stopped
+      STOPPED    – user/e-stop cancelled
+      FAILED     – too many ESP32 comms errors
+    """
+
+    TICK_S            = 0.10   # control loop period
+    STALE_FRAME_S     = 0.50   # treat older frames as "no detection"
+    ALIGN_DEG         = 5.0    # bearing threshold before driving
+    ALIGN_SPEED       = 60     # PWM for in-place rotation
+    DRIVE_SPEED       = 90     # PWM for forward approach
+    SLOW_SPEED        = 55     # PWM when < SLOW_CM from target
+    SLOW_CM           = 40.0   # distance at which we slow down
+
+    def __init__(self, camera):
+        self.camera = camera
+        self.lock = threading.Lock()
+        self.thread = None
+        self._stop_requested = False
+        self.state = "IDLE"
+        self.message = "Idle"
+        self.stop_cm = 15.0
+        self.last_det = {}
+        self.esp_errors = 0
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, stop_cm: float = 15.0):
+        with self.lock:
+            if self.running():
+                raise RuntimeError("Auto-approach already running")
+            self.stop_cm = float(stop_cm)
+            self._stop_requested = False
+            self.esp_errors = 0
+            self.last_det = {}
+            self.state = "ALIGNING"
+            self.message = "Starting…"
+            self.camera.set_aruco_enabled(True)
+            self.camera.start()
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+
+    def stop(self, reason: str = "Stopped by user"):
+        with self.lock:
+            self._stop_requested = True
+            self.state = "STOPPED"
+            self.message = reason
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=1.5)
+        send_esp32_drive(0, 0)
+
+    def _loop(self):
+        try:
+            while True:
+                tick_start = time.time()
+
+                with self.lock:
+                    if self._stop_requested:
+                        break
+                    stop_cm = self.stop_cm
+
+                # Keep camera alive even when no browser stream is open
+                with self.camera.lock:
+                    self.camera.last_client_time = tick_start
+                    fresh = (tick_start - self.camera.last_frame_time) <= self.STALE_FRAME_S
+                    detections = list(self.camera.detections) if fresh else []
+                if not self.camera.running:
+                    self.camera.start()
+
+                if not fresh or not detections:
+                    send_esp32_drive(0, 0)
+                    with self.lock:
+                        self.state = "SEARCHING"
+                        self.message = "No marker — waiting"
+                    time.sleep(max(0.0, self.TICK_S - (time.time() - tick_start)))
+                    continue
+
+                det = detections[0]  # nearest marker
+                bearing   = float(det.get("bearing_deg") or 0.0)
+                forward   = float(det.get("forward_cm")  or det.get("distance_cm") or 999.0)
+                dist      = float(det.get("distance_cm") or 999.0)
+
+                with self.lock:
+                    self.last_det = det
+
+                # ── Stop condition ───────────────────────────────────────────
+                if forward <= stop_cm:
+                    send_esp32_drive(0, 0)
+                    with self.lock:
+                        self.state = "DONE"
+                        self.message = f"Reached target — {forward:.0f} cm from marker"
+                    break
+
+                # ── Phase 1: align ───────────────────────────────────────────
+                if abs(bearing) > self.ALIGN_DEG:
+                    if bearing > 0:   # marker to the right → turn right
+                        left, right = self.ALIGN_SPEED, -self.ALIGN_SPEED
+                        direction = "right"
+                    else:             # marker to the left → turn left
+                        left, right = -self.ALIGN_SPEED, self.ALIGN_SPEED
+                        direction = "left"
+                    ok, _ = send_esp32_drive(left, right)
+                    with self.lock:
+                        self.state = "ALIGNING"
+                        self.message = f"Aligning — {bearing:+.1f}° → turning {direction}"
+
+                # ── Phase 2: approach ────────────────────────────────────────
+                else:
+                    speed = self.SLOW_SPEED if forward < self.SLOW_CM else self.DRIVE_SPEED
+                    ok, _ = send_esp32_drive(speed, speed)
+                    with self.lock:
+                        self.state = "APPROACHING"
+                        self.message = f"Approaching — {forward:.0f} cm, bearing {bearing:+.1f}°"
+
+                self.esp_errors = 0 if ok else self.esp_errors + 1
+                if self.esp_errors >= 5:
+                    with self.lock:
+                        self.state = "FAILED"
+                        self.message = "ESP32 not responding — aborted"
+                    break
+
+                time.sleep(max(0.0, self.TICK_S - (time.time() - tick_start)))
+
+        finally:
+            send_esp32_drive(0, 0)
+            send_esp32_cmd("S")
+
+    def status(self):
+        with self.lock:
+            return {
+                "running":      self.running(),
+                "state":        self.state,
+                "message":      self.message,
+                "stop_cm":      self.stop_cm,
+                "bearing_deg":  self.last_det.get("bearing_deg"),
+                "forward_cm":   self.last_det.get("forward_cm"),
+                "distance_cm":  self.last_det.get("distance_cm"),
+                "marker_id":    self.last_det.get("id"),
+            }
+
+
+aruco_approach = ArucoApproach(csi_camera)
+
+
+@app.route("/api/approach/start", methods=["POST"])
+def api_approach_start():
+    if not csi_camera.aruco.available:
+        return jsonify(success=False, error=csi_camera.aruco.error or "ArUco not available"), 503
+    data = request.get_json() or {}
+    stop_cm = float(data.get("stop_cm", 15.0))
+    try:
+        aruco_approach.start(stop_cm=stop_cm)
+    except RuntimeError as exc:
+        return jsonify(success=False, error=str(exc)), 409
+    return jsonify(success=True, **aruco_approach.status())
+
+
+@app.route("/api/approach/stop", methods=["POST"])
+def api_approach_stop():
+    aruco_approach.stop("Stopped by user")
+    return jsonify(success=True, **aruco_approach.status())
+
+
+@app.route("/api/approach/status", methods=["GET"])
+def api_approach_status():
+    return jsonify(success=True, **aruco_approach.status())
 
 
 if __name__ == "__main__":
