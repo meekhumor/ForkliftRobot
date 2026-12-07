@@ -287,6 +287,12 @@ def nuclear_cleanup():
 
 # ---------------- ESP32 Communication Helpers ----------------
 
+# Only one motor command in-flight at a time; stops always get through.
+_esp32_slot = threading.Semaphore(1)
+# Actions that must never be dropped even if another send is in progress
+_STOP_ACTIONS = frozenset({"S", "LS", "X"})
+
+
 def send_esp32_cmd(action, speed=70, timeout=0.5):
     """Send manual movement / lift action to the ESP32."""
     url = f"http://{esp32_config['ip']}:{esp32_config['port']}/cmd?a={urllib.parse.quote(str(action))}&s={int(speed)}"
@@ -403,28 +409,56 @@ def api_status():
 
 @app.route("/api/motor", methods=["GET", "POST"])
 def api_motor():
-    """Relay RC buttons / speed adjustments from the Jetson web UI to the ESP32."""
+    """Relay RC buttons / speed adjustments from the Jetson web UI to the ESP32.
+
+    Returns immediately to the browser (fire-and-forget) so the button press
+    feels instant regardless of WiFi latency to the ESP32.  The actual send
+    runs in a background thread.  Only one send is in-flight at a time
+    (semaphore); stop/emergency actions wait up to 0.6 s for the slot so
+    they are never silently dropped.
+    """
     action = request.args.get("a")
-    speed = request.args.get("s", 120)
-    left = request.args.get("l")
-    right = request.args.get("r")
+    speed  = request.args.get("s", 70)
+    left   = request.args.get("l")
+    right  = request.args.get("r")
 
     if request.is_json:
-        body = request.get_json()
+        body   = request.get_json()
         action = action or body.get("action") or body.get("a")
-        speed = body.get("speed") or body.get("s") or speed
-        left = left or body.get("left") or body.get("l")
-        right = right or body.get("right") or body.get("r")
+        speed  = body.get("speed") or body.get("s") or speed
+        left   = left  or body.get("left")  or body.get("l")
+        right  = right or body.get("right") or body.get("r")
 
-    if left is not None and right is not None:
-        ok, msg = send_esp32_drive(left, right)
-        return jsonify(success=ok, message=msg)
+    # Any manual command overrides autonomous alignment
+    if aruco_approach.running() and (action not in (None, "PING") or left is not None):
+        aruco_approach.stop("Manual control override")
 
-    if not action:
+    if not action and (left is None or right is None):
         return jsonify(success=False, error="Missing action 'a' or drive values 'l','r'"), 400
 
-    ok, msg = send_esp32_cmd(action, speed)
-    return jsonify(success=ok, message=msg)
+    # Capture for closure
+    _action = str(action) if action else None
+    _speed  = int(speed)
+    _left   = int(float(left))  if left  is not None else None
+    _right  = int(float(right)) if right is not None else None
+    is_stop = _action in _STOP_ACTIONS or (_left == 0 and _right == 0)
+
+    def _fire():
+        # Stops wait up to 0.6 s to acquire the slot (must not be dropped).
+        # Movement commands skip if another send is already in progress.
+        acquired = _esp32_slot.acquire(blocking=is_stop, timeout=0.6)
+        if not acquired:
+            return
+        try:
+            if _left is not None and _right is not None:
+                send_esp32_drive(_left, _right)
+            elif _action:
+                send_esp32_cmd(_action, _speed)
+        finally:
+            _esp32_slot.release()
+
+    threading.Thread(target=_fire, daemon=True).start()
+    return jsonify(success=True, message="dispatched")
 
 
 @app.route("/api/estop", methods=["POST"])

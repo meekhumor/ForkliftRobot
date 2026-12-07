@@ -61,11 +61,11 @@ const int pwmPins[M_COUNT] = {
 };
 
 // ---------------- Ramp (acceleration) settings ----------------
-const float DRIVE_ACCEL_RATE = 400.0f;
-const float DRIVE_DECEL_RATE = 600.0f;
+const float DRIVE_ACCEL_RATE = 160.0f;  // 0→70 in ~440 ms
+const float DRIVE_DECEL_RATE = 120.0f;  // 70→0 in ~583 ms  (feels smooth)
 
-const float LIFT_ACCEL_RATE  = 300.0f;
-const float LIFT_DECEL_RATE  = 500.0f;
+const float LIFT_ACCEL_RATE  = 220.0f;
+const float LIFT_DECEL_RATE  = 220.0f;
 
 const int MOTOR_MIN_PWM = 0;
 const unsigned long RAMP_INTERVAL_MS = 10;
