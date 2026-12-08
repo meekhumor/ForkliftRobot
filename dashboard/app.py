@@ -1559,6 +1559,7 @@ class ArucoApproach:
     SCAN_SWEEP_S      = 1.2    # seconds to rotate each direction
     LIFT_SPEED        = 140    # PWM for auto-lift after reaching target
     LIFT_DURATION_S   = 5.0    # seconds to raise fork after docking
+    FINAL_ALIGN_DEG   = 2.0    # bearing tolerance for final centering pass
 
     def __init__(self, camera):
         self.camera = camera
@@ -1675,7 +1676,31 @@ class ArucoApproach:
                 if forward <= stop_cm:
                     send_esp32_drive(0, 0)
 
-                    # Raise fork for LIFT_DURATION_S seconds
+                    # ── Final centering: rotate until bearing ≈ 0 ───────────
+                    while True:
+                        with self.lock:
+                            if self._stop_requested:
+                                break
+                        with self.camera.lock:
+                            fc_fresh = (time.time() - self.camera.last_frame_time) <= self.STALE_FRAME_S
+                            fc_dets  = list(self.camera.detections) if fc_fresh else []
+                        if not fc_dets:
+                            send_esp32_drive(0, 0)
+                            break
+                        fc_bearing = float(fc_dets[0].get("bearing_deg") or 0.0)
+                        if abs(fc_bearing) <= self.FINAL_ALIGN_DEG:
+                            send_esp32_drive(0, 0)
+                            break
+                        if fc_bearing > 0:
+                            send_esp32_drive(self.ALIGN_SPEED, -self.ALIGN_SPEED)
+                        else:
+                            send_esp32_drive(-self.ALIGN_SPEED, self.ALIGN_SPEED)
+                        with self.lock:
+                            self.state   = "CENTERING"
+                            self.message = f"Final centre — {fc_bearing:+.1f}°"
+                        time.sleep(self.TICK_S)
+
+                    # ── Raise fork for LIFT_DURATION_S seconds ───────────────
                     lift_start = time.time()
                     while True:
                         with self.lock:
