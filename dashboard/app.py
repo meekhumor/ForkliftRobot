@@ -1557,6 +1557,8 @@ class ArucoApproach:
     SCAN_SPEED        = 45     # PWM for left-right search rotation
     SCAN_WAIT_S       = 1.5    # seconds of no detection before scanning
     SCAN_SWEEP_S      = 1.2    # seconds to rotate each direction
+    LIFT_SPEED        = 140    # PWM for auto-lift after reaching target
+    LIFT_DURATION_S   = 5.0    # seconds to raise fork after docking
 
     def __init__(self, camera):
         self.camera = camera
@@ -1672,9 +1674,27 @@ class ArucoApproach:
                 # ── Stop condition ───────────────────────────────────────────
                 if forward <= stop_cm:
                     send_esp32_drive(0, 0)
+
+                    # Raise fork for LIFT_DURATION_S seconds
+                    lift_start = time.time()
+                    while True:
+                        with self.lock:
+                            if self._stop_requested:
+                                break
+                        elapsed = time.time() - lift_start
+                        if elapsed >= self.LIFT_DURATION_S:
+                            break
+                        send_esp32_cmd("UP", self.LIFT_SPEED)
+                        remaining = self.LIFT_DURATION_S - elapsed
+                        with self.lock:
+                            self.state   = "LIFTING"
+                            self.message = f"Raising fork — {remaining:.1f}s"
+                        time.sleep(0.25)   # keepalive well within 800 ms watchdog
+
+                    send_esp32_cmd("LS")   # stop lift motor
                     with self.lock:
-                        self.state = "DONE"
-                        self.message = f"Reached target — {forward:.0f} cm from marker"
+                        self.state   = "DONE"
+                        self.message = f"Docked at {forward:.0f} cm — fork raised"
                     break
 
                 # ── Phase 1: align ───────────────────────────────────────────
