@@ -566,13 +566,15 @@
             }
 
             // Live drag arrow preview (before mouseup)
-            if (goalDragActive && goalDragStart && goalDragCurrent &&
-                    mapClickMode !== "crop" && mapClickMode !== "initialpose") {
+            if (goalDragActive && goalDragStart && goalDragCurrent && mapClickMode !== "crop") {
                 const dx = goalDragCurrent.cx - goalDragStart.cx;
                 const dy = goalDragCurrent.cy - goalDragStart.cy;
                 const previewYaw = Math.atan2(-dy, dx);
+                const previewColor = mapClickMode === "initialpose"
+                    ? "rgba(16,185,129,0.6)"
+                    : "rgba(251,113,133,0.55)";
                 drawGoalArrow(ctx, goalDragStart.cx, goalDragStart.cy,
-                    previewYaw, "rgba(251,113,133,0.55)", null);
+                    previewYaw, previewColor, null);
             }
 
             // 3b. Draw Selected Initial Pose marker if set
@@ -581,18 +583,9 @@
                 const initGridY = (selectedInitialPose.y - info.origin.position.y) / info.resolution;
                 const ix = drawX + initGridX * scale;
                 const iy = drawY + (height - 1 - initGridY) * scale;
-
-                ctx.fillStyle = "#10b981";
-                ctx.beginPath();
-                ctx.arc(ix, iy, 7, 0, Math.PI * 2);
-                ctx.fill();
-                ctx.strokeStyle = "#ffffff";
-                ctx.lineWidth = 2;
-                ctx.stroke();
-
-                ctx.fillStyle = "#a7f3d0";
-                ctx.font = "bold 11px sans-serif";
-                ctx.fillText("ESTIMATE", ix + 10, iy + 4);
+                const iyaw = selectedInitialPose.yaw || 0.0;
+                drawGoalArrow(ctx, ix, iy, iyaw, "#10b981",
+                    `POSE ${(iyaw * 180 / Math.PI).toFixed(0)}°`);
             }
 
             // 4. Draw Live Robot Position, Heading, and Forks
@@ -776,7 +769,7 @@
             }
 
             if (mapClickMode === "initialpose") {
-                selectedInitialPose = { x: worldX, y: worldY };
+                selectedInitialPose = { x: worldX, y: worldY, yaw };
                 const initX   = document.getElementById("init-x");
                 const initY   = document.getElementById("init-y");
                 const initYaw = document.getElementById("init-yaw");
