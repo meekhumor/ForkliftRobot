@@ -1863,7 +1863,7 @@ class AutoDockPipeline:
       DONE / FAILED / STOPPED – terminal states mirrored from ArucoApproach
     """
 
-    ARUCO_EARLY_CM = 150.0   # start approach if ArUco seen within this range
+    ARUCO_EARLY_CM = 30.0   # start approach if ArUco seen within this range
 
     def __init__(self, camera, approach: ArucoApproach):
         self.camera   = camera
@@ -2071,7 +2071,7 @@ class MissionPipeline:
     """
 
     STEP_NAMES = ["GO_TO_SOURCE", "PICKUP", "GO_TO_DEST", "DROP"]
-    ARUCO_EARLY_CM = 150.0
+    ARUCO_EARLY_CM = 30.0
 
     def __init__(self, camera, approach: ArucoApproach):
         self.camera   = camera

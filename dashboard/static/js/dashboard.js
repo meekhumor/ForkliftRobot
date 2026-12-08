@@ -2006,7 +2006,7 @@
             dest_yaw:   parseFloat(document.getElementById("mDstYaw")?.value) || 0,
             dest_id:    parseInt(document.getElementById("mDstId")?.value)    || 1,
             stop_cm:     parseFloat(document.getElementById("mStopCm")?.value)    || 11,
-            early_cm:    parseFloat(document.getElementById("mEarlyCm")?.value)   || 150,
+            early_cm:    parseFloat(document.getElementById("mEarlyCm")?.value)   || 30,
             drive_speed: parseInt(document.getElementById("mDriveSpeed")?.value)  || 90,
         };
 
