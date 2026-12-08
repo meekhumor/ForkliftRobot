@@ -1912,16 +1912,38 @@
         });
     }
 
-    // "From Map" buttons — copy current nav goal coords into source/dest fields
+    // Speed slider live label
+    const mDriveSpeedSlider = document.getElementById("mDriveSpeed");
+    const mDriveSpeedLabel  = document.getElementById("mDriveSpeedValue");
+    mDriveSpeedSlider?.addEventListener("input", () => {
+        if (mDriveSpeedLabel) mDriveSpeedLabel.textContent = mDriveSpeedSlider.value;
+    });
+
+    // Helper: format saved coords for display
+    function fmtCoords(x, y, yaw) {
+        return `X: ${parseFloat(x).toFixed(3)} m  |  Y: ${parseFloat(y).toFixed(3)} m  |  Yaw: ${parseFloat(yaw).toFixed(2)} rad`;
+    }
+
+    // "Set from Nav Goal" — save current nav-x/nav-y/nav-yaw into hidden fields and update display
     document.getElementById("mSrcFromMapBtn")?.addEventListener("click", () => {
-        document.getElementById("mSrcX").value   = document.getElementById("nav-x")?.value   || "0";
-        document.getElementById("mSrcY").value   = document.getElementById("nav-y")?.value   || "0";
-        document.getElementById("mSrcYaw").value = document.getElementById("nav-yaw")?.value || "0";
+        const x   = document.getElementById("nav-x")?.value   || "0";
+        const y   = document.getElementById("nav-y")?.value   || "0";
+        const yaw = document.getElementById("nav-yaw")?.value || "0";
+        document.getElementById("mSrcX").value   = x;
+        document.getElementById("mSrcY").value   = y;
+        document.getElementById("mSrcYaw").value = yaw;
+        const disp = document.getElementById("mSrcDisplay");
+        if (disp) { disp.textContent = fmtCoords(x, y, yaw); disp.style.color = "#38bdf8"; }
     });
     document.getElementById("mDstFromMapBtn")?.addEventListener("click", () => {
-        document.getElementById("mDstX").value   = document.getElementById("nav-x")?.value   || "0";
-        document.getElementById("mDstY").value   = document.getElementById("nav-y")?.value   || "0";
-        document.getElementById("mDstYaw").value = document.getElementById("nav-yaw")?.value || "0";
+        const x   = document.getElementById("nav-x")?.value   || "0";
+        const y   = document.getElementById("nav-y")?.value   || "0";
+        const yaw = document.getElementById("nav-yaw")?.value || "0";
+        document.getElementById("mDstX").value   = x;
+        document.getElementById("mDstY").value   = y;
+        document.getElementById("mDstYaw").value = yaw;
+        const disp = document.getElementById("mDstDisplay");
+        if (disp) { disp.textContent = fmtCoords(x, y, yaw); disp.style.color = "#34d399"; }
     });
 
     function updateMissionProgress(d) {
@@ -1983,13 +2005,18 @@
             dest_y:     parseFloat(document.getElementById("mDstY")?.value)   || 0,
             dest_yaw:   parseFloat(document.getElementById("mDstYaw")?.value) || 0,
             dest_id:    parseInt(document.getElementById("mDstId")?.value)    || 1,
-            stop_cm:    parseFloat(document.getElementById("mStopCm")?.value) || 11,
-            early_cm:   parseFloat(document.getElementById("mEarlyCm")?.value)|| 150,
+            stop_cm:     parseFloat(document.getElementById("mStopCm")?.value)    || 11,
+            early_cm:    parseFloat(document.getElementById("mEarlyCm")?.value)   || 150,
+            drive_speed: parseInt(document.getElementById("mDriveSpeed")?.value)  || 90,
         };
 
-        const zeroes = payload.source_x === 0 && payload.source_y === 0 &&
-                       payload.dest_x   === 0 && payload.dest_y   === 0;
-        if (zeroes && !confirm("Both source and destination are at (0,0). Continue?")) return;
+        const srcSet = document.getElementById("mSrcDisplay")?.style.color === "rgb(56, 189, 248)";
+        const dstSet = document.getElementById("mDstDisplay")?.style.color === "rgb(52, 211, 153)";
+        if (!srcSet || !dstSet) {
+            const missing = [!srcSet && "Source", !dstSet && "Destination"].filter(Boolean).join(" and ");
+            alert(`${missing} goal not set.\nUse the Nav Goal panel to set a goal, then click "Set from Nav Goal".`);
+            return;
+        }
 
         try {
             const resp = await fetch("/api/mission/start", {

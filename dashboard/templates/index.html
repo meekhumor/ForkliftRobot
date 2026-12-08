@@ -453,59 +453,54 @@
       </div>
 
       <!-- CONFIG GRID -->
+      <!-- Hidden inputs hold the saved coordinates so JS can read them -->
+      <input type="hidden" id="mSrcX" value="0.0">
+      <input type="hidden" id="mSrcY" value="0.0">
+      <input type="hidden" id="mSrcYaw" value="0.0">
+      <input type="hidden" id="mDstX" value="0.0">
+      <input type="hidden" id="mDstY" value="0.0">
+      <input type="hidden" id="mDstYaw" value="0.0">
+
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:14px;">
 
         <!-- SOURCE -->
         <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:14px;">
           <div style="font-size:12px;font-weight:700;color:#38bdf8;margin-bottom:10px;text-transform:uppercase;">📦 Source (Pickup)</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:10px;">
-            <div>
-              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">X (m)</label>
-              <input id="mSrcX" type="number" step="0.05" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
-            </div>
-            <div>
-              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Y (m)</label>
-              <input id="mSrcY" type="number" step="0.05" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
-            </div>
-            <div>
-              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Yaw (rad)</label>
-              <input id="mSrcYaw" type="number" step="0.1" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
-            </div>
+          <div id="mSrcDisplay" style="font-family:monospace;font-size:13px;background:#0a0f1e;border:1px solid #334155;border-radius:6px;padding:8px 12px;margin-bottom:10px;color:#94a3b8;">
+            Not set — click Set from Nav Goal
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <button id="mSrcFromMapBtn" class="button" style="padding:7px 14px;font-size:12px;font-weight:700;background:#0c2a40;border-color:#38bdf8;color:#38bdf8;">📍 Set from Nav Goal</button>
             <label style="font-size:12px;color:var(--muted);">ArUco ID:</label>
             <select id="mSrcId" style="flex:1;padding:7px 10px;border-radius:6px;background:#1e293b;border:1px solid #334155;color:inherit;font-size:13px;">
               <option value="0">ID 0</option>
             </select>
-            <button id="mSrcFromMapBtn" class="button" style="padding:5px 10px;font-size:11px;" title="Use current nav goal as source">From Map</button>
           </div>
         </div>
 
         <!-- DESTINATION -->
         <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:14px;">
           <div style="font-size:12px;font-weight:700;color:#34d399;margin-bottom:10px;text-transform:uppercase;">🏁 Destination (Drop)</div>
-          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:10px;">
-            <div>
-              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">X (m)</label>
-              <input id="mDstX" type="number" step="0.05" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
-            </div>
-            <div>
-              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Y (m)</label>
-              <input id="mDstY" type="number" step="0.05" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
-            </div>
-            <div>
-              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Yaw (rad)</label>
-              <input id="mDstYaw" type="number" step="0.1" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
-            </div>
+          <div id="mDstDisplay" style="font-family:monospace;font-size:13px;background:#0a0f1e;border:1px solid #334155;border-radius:6px;padding:8px 12px;margin-bottom:10px;color:#94a3b8;">
+            Not set — click Set from Nav Goal
           </div>
           <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <button id="mDstFromMapBtn" class="button" style="padding:7px 14px;font-size:12px;font-weight:700;background:#06301e;border-color:#34d399;color:#34d399;">📍 Set from Nav Goal</button>
             <label style="font-size:12px;color:var(--muted);">ArUco ID:</label>
             <select id="mDstId" style="flex:1;padding:7px 10px;border-radius:6px;background:#1e293b;border:1px solid #334155;color:inherit;font-size:13px;">
               <option value="1">ID 1</option>
             </select>
-            <button id="mDstFromMapBtn" class="button" style="padding:5px 10px;font-size:11px;" title="Use current nav goal as destination">From Map</button>
           </div>
         </div>
+      </div>
+
+      <!-- APPROACH SPEED SLIDER -->
+      <div class="speed-section" style="margin-bottom:14px;">
+        <div class="speed-header">
+          <span>APPROACH SPEED (PWM)</span>
+          <strong id="mDriveSpeedValue">90</strong>
+        </div>
+        <input class="speed-slider" id="mDriveSpeed" type="range" min="40" max="150" value="90">
       </div>
 
       <!-- OPTIONS + ACTIONS -->

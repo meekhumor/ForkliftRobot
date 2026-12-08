@@ -1586,13 +1586,14 @@ class ArucoApproach:
         return self.thread is not None and self.thread.is_alive()
 
     def start(self, stop_cm: float = 11.0, target_id: int = None,
-              lift_action: str = "raise"):
+              lift_action: str = "raise", drive_speed: int = None):
         with self.lock:
             if self.running():
                 raise RuntimeError("Auto-approach already running")
             self.stop_cm     = float(stop_cm)
-            self.target_id   = target_id    # None = any marker
-            self.lift_action = lift_action  # "raise" or "lower"
+            self.target_id   = target_id
+            self.lift_action = lift_action
+            self._drive_speed = int(drive_speed) if drive_speed is not None else self.DRIVE_SPEED
             self._stop_requested = False
             self.esp_errors = 0
             self.last_det = {}
@@ -1786,7 +1787,7 @@ class ArucoApproach:
 
                 # ── Phase 2: approach ────────────────────────────────────────
                 else:
-                    speed = self.SLOW_SPEED if forward < self.SLOW_CM else self.DRIVE_SPEED
+                    speed = self.SLOW_SPEED if forward < self.SLOW_CM else self._drive_speed
                     ok, _ = send_esp32_drive(speed, speed)
                     with self.lock:
                         self.state = "APPROACHING"
@@ -1814,6 +1815,7 @@ class ArucoApproach:
                 "stop_cm":      self.stop_cm,
                 "target_id":    self.target_id,
                 "lift_action":  self.lift_action,
+                "drive_speed":  getattr(self, "_drive_speed", self.DRIVE_SPEED),
                 "bearing_deg":  self.last_det.get("bearing_deg"),
                 "forward_cm":   self.last_det.get("forward_cm"),
                 "distance_cm":  self.last_det.get("distance_cm"),
@@ -2101,7 +2103,8 @@ class MissionPipeline:
 
     def start(self, source_goal: dict, source_id: int,
               dest_goal: dict,   dest_id: int,
-              stop_cm: float = 11.0, early_cm: float = ARUCO_EARLY_CM):
+              stop_cm: float = 11.0, early_cm: float = ARUCO_EARLY_CM,
+              drive_speed: int = 90):
         with self.lock:
             if self.running():
                 raise RuntimeError("Mission already running")
@@ -2111,6 +2114,7 @@ class MissionPipeline:
             self._dest_id     = int(dest_id)
             self._stop_cm     = float(stop_cm)
             self._early_cm    = float(early_cm)
+            self._drive_speed = int(drive_speed)
             self._stop_requested = False
             self.step      = "GO_TO_SOURCE"
             self.step_idx  = 0
@@ -2193,6 +2197,7 @@ class MissionPipeline:
             stop_cm=self._stop_cm,
             target_id=target_id,
             lift_action=lift_action,
+            drive_speed=self._drive_speed,
         )
         while self.approach.running():
             with self.lock:
@@ -2260,8 +2265,9 @@ def api_mission_start():
                 "yaw": float(data.get("dest_yaw", 0.0)),
             },
             dest_id    = int(data.get("dest_id",    1)),
-            stop_cm    = float(data.get("stop_cm",  11.0)),
-            early_cm   = float(data.get("early_cm", MissionPipeline.ARUCO_EARLY_CM)),
+            stop_cm     = float(data.get("stop_cm",     11.0)),
+            early_cm    = float(data.get("early_cm",    MissionPipeline.ARUCO_EARLY_CM)),
+            drive_speed = int(data.get("drive_speed",   90)),
         )
     except RuntimeError as exc:
         return jsonify(success=False, error=str(exc)), 409
