@@ -1556,8 +1556,9 @@ class ArucoApproach:
 
     TICK_S            = 0.10   # control loop period
     STALE_FRAME_S     = 0.50   # treat older frames as "no detection"
-    ALIGN_DEG         = 5.0    # bearing threshold before driving
-    ALIGN_SPEED       = 60     # PWM for alignment turns (both directions)
+    ALIGN_DEG         = 5.0    # bearing tolerance for final centering pass
+    STEER_DEG         = 20.0   # below this: steer-while-driving; above: rotate in place
+    ALIGN_SPEED       = 60     # max PWM for alignment / steering correction
     DRIVE_SPEED       = 90     # PWM for forward approach
     SLOW_SPEED        = 55     # PWM when < SLOW_CM from target
     SLOW_CM           = 40.0   # distance at which we slow down
@@ -1774,25 +1775,32 @@ class ArucoApproach:
                         self.message = f"Docked at {forward:.0f} cm — {done_msg}"
                     break
 
-                # ── Phase 1: align ───────────────────────────────────────────
-                if abs(bearing) > self.ALIGN_DEG:
-                    if bearing > 0:   # marker to the right → turn right
-                        left, right = self.ALIGN_SPEED, -self.ALIGN_SPEED
-                        direction = "right"
-                    else:             # marker to the left → turn left
-                        left, right = -self.ALIGN_SPEED, self.ALIGN_SPEED
-                        direction = "left"
+                # ── Drive toward marker (proportional steer-while-driving) ────
+                # Large bearing → rotate in place (proportional speed, no overshoot)
+                # Small / medium bearing → drive forward with differential steering
+                # This prevents oscillation and keeps the marker in view.
+
+                if abs(bearing) > self.STEER_DEG:
+                    # Proportional rotation: full speed at 60°+, minimum 20 PWM
+                    turn_pct   = min(1.0, abs(bearing) / 60.0)
+                    turn_speed = max(20, int(self.ALIGN_SPEED * turn_pct))
+                    if bearing > 0:
+                        left, right = turn_speed, -turn_speed
+                    else:
+                        left, right = -turn_speed, turn_speed
                     ok, _ = send_esp32_drive(left, right)
                     with self.lock:
-                        self.state = "ALIGNING"
-                        self.message = f"Aligning — {bearing:+.1f}° → turning {direction}"
-
-                # ── Phase 2: approach ────────────────────────────────────────
+                        self.state   = "ALIGNING"
+                        self.message = f"Aligning — {bearing:+.1f}° (rotating)"
                 else:
-                    speed = self.SLOW_SPEED if forward < self.SLOW_CM else self._drive_speed
-                    ok, _ = send_esp32_drive(speed, speed)
+                    # Steer while driving: bearing > 0 → turn right (left faster)
+                    fwd   = self.SLOW_SPEED if forward < self.SLOW_CM else self._drive_speed
+                    steer = int(bearing * self.ALIGN_SPEED / self.STEER_DEG)
+                    left  = max(-255, min(255, fwd + steer))
+                    right = max(-255, min(255, fwd - steer))
+                    ok, _ = send_esp32_drive(left, right)
                     with self.lock:
-                        self.state = "APPROACHING"
+                        self.state   = "APPROACHING"
                         self.message = f"Approaching — {forward:.0f} cm, bearing {bearing:+.1f}°"
 
                 self.esp_errors = 0 if ok else self.esp_errors + 1
