@@ -1993,14 +1993,14 @@
             source_x:   parseFloat(document.getElementById("mSrcX")?.value)   || 0,
             source_y:   parseFloat(document.getElementById("mSrcY")?.value)   || 0,
             source_yaw: parseFloat(document.getElementById("mSrcYaw")?.value) || 0,
-            source_id:  parseInt(document.getElementById("mSrcId")?.value)    || 0,
-            dest_x:     parseFloat(document.getElementById("mDstX")?.value)   || 0,
-            dest_y:     parseFloat(document.getElementById("mDstY")?.value)   || 0,
-            dest_yaw:   parseFloat(document.getElementById("mDstYaw")?.value) || 0,
-            dest_id:    parseInt(document.getElementById("mDstId")?.value)    || 1,
-            stop_cm:     parseFloat(document.getElementById("mStopCm")?.value)    || 11,
-            early_cm:    parseFloat(document.getElementById("mEarlyCm")?.value)   || 30,
-            drive_speed: parseInt(document.getElementById("mDriveSpeed")?.value)  || 90,
+            source_id:   Number(document.getElementById("mSrcId")?.value   ?? 0),
+            dest_x:      parseFloat(document.getElementById("mDstX")?.value)   || 0,
+            dest_y:      parseFloat(document.getElementById("mDstY")?.value)   || 0,
+            dest_yaw:    parseFloat(document.getElementById("mDstYaw")?.value) || 0,
+            dest_id:     Number(document.getElementById("mDstId")?.value   ?? 1),
+            stop_cm:     parseFloat(document.getElementById("mStopCm")?.value)   || 11,
+            early_cm:    parseFloat(document.getElementById("mEarlyCm")?.value)  || 30,
+            drive_speed: parseInt(document.getElementById("mDriveSpeed")?.value) || 90,
         };
 
         const srcSet = document.getElementById("mSrcDisplay")?.style.color === "rgb(56, 189, 248)";

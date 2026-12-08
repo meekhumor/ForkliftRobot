@@ -1920,10 +1920,7 @@ class AutoDockPipeline:
         if was_running:
             proc = self._nav_proc
             if proc:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                MissionPipeline._kill_proc_group(proc)
             send_esp32_cmd("S")
             if self.approach.running():
                 self.approach.stop(reason)
@@ -1952,6 +1949,7 @@ class AutoDockPipeline:
                 cwd=str(PROJECT),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
             with self.lock:
                 self._nav_proc = proc
@@ -1961,7 +1959,7 @@ class AutoDockPipeline:
             while True:
                 with self.lock:
                     if self._stop_requested:
-                        proc.kill()
+                        MissionPipeline._kill_proc_group(proc)
                         return
 
                 if proc.poll() is not None:         # nav action finished
@@ -1975,8 +1973,7 @@ class AutoDockPipeline:
                     nearest_cm = dets[0].get("distance_cm") or 9999
                     if nearest_cm < self.early_cm:
                         aruco_triggered = True
-                        proc.kill()
-                        # stop robot immediately
+                        MissionPipeline._kill_proc_group(proc)
                         send_esp32_cmd("S")
                         break
 
@@ -2136,13 +2133,22 @@ class MissionPipeline:
         if was_running:
             proc = self._nav_proc
             if proc:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                self._kill_proc_group(proc)
             send_esp32_cmd("S")
             if self.approach.running():
                 self.approach.stop(reason)
+
+    @staticmethod
+    def _kill_proc_group(proc):
+        """Kill the entire process group so ros2 child doesn't keep driving."""
+        try:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            try:
+                proc.kill()
+            except Exception:
+                pass
 
     def _navigate(self, goal: dict, target_id: int) -> bool:
         """Send nav goal subprocess; return True when goal reached / ArUco found."""
@@ -2167,6 +2173,7 @@ class MissionPipeline:
             cwd=str(PROJECT),
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
+            start_new_session=True,   # own process group → killpg cleans up ros2 child
         )
         with self.lock:
             self._nav_proc = proc
@@ -2174,11 +2181,11 @@ class MissionPipeline:
         while True:
             with self.lock:
                 if self._stop_requested:
-                    proc.kill()
+                    self._kill_proc_group(proc)
                     return False
             if proc.poll() is not None:
                 return True
-            # Early trigger: target marker seen within range
+            # Early trigger: ArUco marker seen within range → skip remaining nav
             with self.camera.lock:
                 fresh = (time.time() - self.camera.last_frame_time) <= 0.5
                 dets  = list(self.camera.detections) if fresh else []
@@ -2186,7 +2193,7 @@ class MissionPipeline:
             if matches:
                 dist = matches[0].get("distance_cm") or 9999
                 if dist < self._early_cm:
-                    proc.kill()
+                    self._kill_proc_group(proc)   # kill ros2 so it stops sending cmd_vel
                     send_esp32_cmd("S")
                     return True
             time.sleep(0.3)
