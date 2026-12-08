@@ -1557,7 +1557,7 @@ class ArucoApproach:
     TICK_S            = 0.10   # control loop period
     STALE_FRAME_S     = 0.50   # treat older frames as "no detection"
     ALIGN_DEG         = 5.0    # bearing threshold before driving
-    ALIGN_SPEED_L     = 75     # left-turn PWM (higher — hardware bias makes left slower)
+    ALIGN_SPEED_L     = 67     # left-turn PWM (higher — hardware bias makes left slower)
     ALIGN_SPEED_R     = 60     # right-turn PWM
     ALIGN_SPEED       = 60     # kept for scan; alignment uses L/R above
     DRIVE_SPEED       = 90     # PWM for forward approach
@@ -1566,6 +1566,7 @@ class ArucoApproach:
     SCAN_SPEED        = 45     # PWM for left-right search rotation
     SCAN_WAIT_S       = 1.5    # seconds of no detection before scanning
     SCAN_SWEEP_S      = 1.2    # seconds to rotate each direction
+    SCAN_PAUSE_S      = 1.5    # seconds to hold still after each rotation (let camera detect)
     LIFT_SPEED        = 140    # PWM for auto-lift after reaching target
     LIFT_DURATION_S   = 5.0    # seconds to raise fork after docking
     FINAL_ALIGN_DEG   = 2.0    # bearing tolerance for final centering pass
@@ -1622,6 +1623,8 @@ class ArucoApproach:
         search_elapsed   = 0.0
         scan_step        = 0
         scan_phase_start = None
+        scan_pausing     = False   # True while holding still after a rotation
+        scan_pause_start = None
 
         try:
             while True:
@@ -1652,22 +1655,44 @@ class ArucoApproach:
                         if scan_phase_start is None:
                             scan_phase_start = tick_start
 
-                        # Advance to next half-step when this one expires
-                        if tick_start - scan_phase_start >= self.SCAN_SWEEP_S:
-                            scan_step       += 1
-                            scan_phase_start = tick_start
-
-                        if scan_step >= len(SCAN_DIRS):
+                        if scan_pausing:
+                            # Holding still — give camera time to detect
                             send_esp32_drive(0, 0)
-                            with self.lock:
-                                self.state   = "FAILED"
-                                self.message = "Marker not found after 2 sweeps — stopped"
-                            break
-
-                        turn = self.SCAN_SPEED * SCAN_DIRS[scan_step]
-                        send_esp32_drive(turn, -turn)
-                        sweep_num = scan_step // 4 + 1
-                        msg = f"Sweep {sweep_num}/2 {SCAN_LABEL[scan_step]}"
+                            pause_elapsed = tick_start - scan_pause_start
+                            remaining_pause = self.SCAN_PAUSE_S - pause_elapsed
+                            if remaining_pause <= 0:
+                                # Pause done — advance to next direction
+                                scan_step       += 1
+                                scan_pausing     = False
+                                scan_phase_start = tick_start
+                                if scan_step >= len(SCAN_DIRS):
+                                    send_esp32_drive(0, 0)
+                                    with self.lock:
+                                        self.state   = "FAILED"
+                                        self.message = "Marker not found after 2 sweeps — stopped"
+                                    break
+                            sweep_num = min(scan_step // 4 + 1, 2)
+                            msg = f"Sweep {sweep_num}/2 — looking… {max(0.0, remaining_pause):.1f}s"
+                        else:
+                            # Rotating phase
+                            if tick_start - scan_phase_start >= self.SCAN_SWEEP_S:
+                                # Rotation done — stop and hold
+                                scan_pausing     = True
+                                scan_pause_start = tick_start
+                                send_esp32_drive(0, 0)
+                                sweep_num = scan_step // 4 + 1
+                                msg = f"Sweep {sweep_num}/2 — holding to detect…"
+                            else:
+                                if scan_step >= len(SCAN_DIRS):
+                                    send_esp32_drive(0, 0)
+                                    with self.lock:
+                                        self.state   = "FAILED"
+                                        self.message = "Marker not found after 2 sweeps — stopped"
+                                    break
+                                turn = self.SCAN_SPEED * SCAN_DIRS[scan_step]
+                                send_esp32_drive(turn, -turn)
+                                sweep_num = scan_step // 4 + 1
+                                msg = f"Sweep {sweep_num}/2 {SCAN_LABEL[scan_step]}"
                     else:
                         send_esp32_drive(0, 0)
                         msg = f"No marker — scanning in {self.SCAN_WAIT_S - search_elapsed:.1f}s"
@@ -1682,6 +1707,8 @@ class ArucoApproach:
                 search_elapsed   = 0.0
                 scan_step        = 0
                 scan_phase_start = None
+                scan_pausing     = False
+                scan_pause_start = None
 
                 det = detections[0]  # nearest marker
                 bearing   = float(det.get("bearing_deg") or 0.0)
