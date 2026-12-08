@@ -1605,13 +1605,15 @@ class ArucoApproach:
             self.thread.start()
 
     def stop(self, reason: str = "Stopped by user"):
+        was_running = self.running()
         with self.lock:
             self._stop_requested = True
             self.state = "STOPPED"
             self.message = reason
-        if self.thread and self.thread is not threading.current_thread():
-            self.thread.join(timeout=1.5)
-        send_esp32_drive(0, 0)
+        if was_running:
+            if self.thread and self.thread is not threading.current_thread():
+                self.thread.join(timeout=1.5)
+            send_esp32_drive(0, 0)
 
     def _loop(self):
         # Sweep sequence: right → center → left → center (one full sweep).
@@ -1910,22 +1912,21 @@ class AutoDockPipeline:
             self.thread.start()
 
     def stop(self, reason: str = "Stopped by user"):
+        was_running = self.running()
         with self.lock:
             self._stop_requested = True
             self.state   = "STOPPED"
             self.message = reason
-        # kill nav subprocess
-        proc = self._nav_proc
-        if proc:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        # stop motors
-        send_esp32_cmd("S")
-        # stop ArUco approach if running
-        if self.approach.running():
-            self.approach.stop(reason)
+        if was_running:
+            proc = self._nav_proc
+            if proc:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            send_esp32_cmd("S")
+            if self.approach.running():
+                self.approach.stop(reason)
 
     def _loop(self):
         try:
@@ -2127,19 +2128,21 @@ class MissionPipeline:
             self.thread.start()
 
     def stop(self, reason: str = "Stopped by user"):
+        was_running = self.running()
         with self.lock:
             self._stop_requested = True
             self.state   = "STOPPED"
             self.message = reason
-        proc = self._nav_proc
-        if proc:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-        send_esp32_cmd("S")
-        if self.approach.running():
-            self.approach.stop(reason)
+        if was_running:
+            proc = self._nav_proc
+            if proc:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            send_esp32_cmd("S")
+            if self.approach.running():
+                self.approach.stop(reason)
 
     def _navigate(self, goal: dict, target_id: int) -> bool:
         """Send nav goal subprocess; return True when goal reached / ArUco found."""
