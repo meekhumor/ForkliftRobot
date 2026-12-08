@@ -2194,6 +2194,8 @@ class MissionPipeline:
                     self._kill_proc_group(proc)
                     return False
             if proc.poll() is not None:
+                # Nav goal reached — scan environment for target marker before approach
+                self._scan_for_marker(target_id)
                 return True
             # Early trigger: ArUco marker seen within range → skip remaining nav
             with self.camera.lock:
@@ -2203,10 +2205,51 @@ class MissionPipeline:
             if matches:
                 dist = matches[0].get("distance_cm") or 9999
                 if dist < self._early_cm:
-                    self._kill_proc_group(proc)   # kill ros2 so it stops sending cmd_vel
+                    self._kill_proc_group(proc)
                     send_esp32_cmd("S")
                     return True
             time.sleep(0.3)
+
+    def _scan_for_marker(self, target_id: int, timeout_s: float = 15.0) -> bool:
+        """Rotate slowly (up to full 360°) to find target ArUco in the environment.
+        Stops as soon as the marker is detected. Returns True if found."""
+        scan_speed = ArucoApproach.SCAN_SPEED   # 45 PWM — slow enough to detect
+        tick       = 0.10
+        elapsed    = 0.0
+
+        with self.lock:
+            self.message = f"Scanning for ArUco ID {target_id}…"
+
+        while elapsed < timeout_s:
+            with self.lock:
+                if self._stop_requested:
+                    break
+
+            # Check camera for the target marker
+            with self.camera.lock:
+                fresh = (time.time() - self.camera.last_frame_time) <= 0.5
+                dets  = list(self.camera.detections) if fresh else []
+            matches = [d for d in dets if d.get("id") == target_id]
+
+            if matches:
+                send_esp32_drive(0, 0)
+                dist = matches[0].get("distance_cm") or 0
+                with self.lock:
+                    self.message = f"Found ArUco ID {target_id} at {dist:.0f} cm — starting approach"
+                time.sleep(0.3)   # let bot settle before approach
+                return True
+
+            # Rotate clockwise slowly
+            send_esp32_drive(scan_speed, -scan_speed)
+            with self.lock:
+                remaining = timeout_s - elapsed
+                self.message = f"Scanning environment… {remaining:.0f}s"
+
+            time.sleep(tick)
+            elapsed += tick
+
+        send_esp32_drive(0, 0)
+        return False
 
     def _do_approach(self, target_id: int, lift_action: str) -> bool:
         """Run ArUco approach; return True on DONE, False on FAILED/STOPPED."""
