@@ -1877,4 +1877,154 @@
         } catch (_) {}
     }, 200);
 
+    // -------------------------------------------------------------------------
+    // Mission Control — Pick & Place
+    // -------------------------------------------------------------------------
+    const missionStartBtn = document.getElementById("missionStartBtn");
+    const missionStopBtn  = document.getElementById("missionStopBtn");
+    const missionStateTag = document.getElementById("missionStateTag");
+    const missionMsgEl    = document.getElementById("missionMsg");
+
+    const MISSION_STEPS = ["GO_TO_SOURCE", "PICKUP", "GO_TO_DEST", "DROP"];
+
+    // Populate ArUco ID dropdowns from camera detections
+    function refreshArucoIdDropdowns(detections) {
+        const selects = [
+            document.getElementById("mSrcId"),
+            document.getElementById("mDstId"),
+        ];
+        if (!detections || detections.length === 0) return;
+        const ids = [...new Set(detections.map(d => d.id).filter(id => id != null))].sort((a, b) => a - b);
+        selects.forEach(sel => {
+            if (!sel) return;
+            const current = sel.value;
+            // Add missing IDs
+            ids.forEach(id => {
+                if (!sel.querySelector(`option[value="${id}"]`)) {
+                    const opt = document.createElement("option");
+                    opt.value = id;
+                    opt.textContent = `ID ${id}`;
+                    sel.appendChild(opt);
+                }
+            });
+            // Restore selection
+            if (current != null) sel.value = current;
+        });
+    }
+
+    // "From Map" buttons — copy current nav goal coords into source/dest fields
+    document.getElementById("mSrcFromMapBtn")?.addEventListener("click", () => {
+        document.getElementById("mSrcX").value   = document.getElementById("nav-x")?.value   || "0";
+        document.getElementById("mSrcY").value   = document.getElementById("nav-y")?.value   || "0";
+        document.getElementById("mSrcYaw").value = document.getElementById("nav-yaw")?.value || "0";
+    });
+    document.getElementById("mDstFromMapBtn")?.addEventListener("click", () => {
+        document.getElementById("mDstX").value   = document.getElementById("nav-x")?.value   || "0";
+        document.getElementById("mDstY").value   = document.getElementById("nav-y")?.value   || "0";
+        document.getElementById("mDstYaw").value = document.getElementById("nav-yaw")?.value || "0";
+    });
+
+    function updateMissionProgress(d) {
+        const completed  = d.completed  || [];
+        const stepIdx    = d.step_idx   ?? -1;
+        const isRunning  = !!d.running;
+        const isDone     = d.state === "DONE";
+
+        MISSION_STEPS.forEach((name, i) => {
+            const stepEl = document.getElementById(`mstep${i}`);
+            const lineEl = document.getElementById(`mline${i}`);
+            if (!stepEl) return;
+
+            const done   = completed.includes(name) || (isDone && i < 4);
+            const active = !done && isRunning && i === stepIdx;
+
+            stepEl.classList.toggle("done",   done);
+            stepEl.classList.toggle("active", active);
+            if (lineEl) lineEl.classList.toggle("done", done || (isRunning && i < stepIdx));
+        });
+    }
+
+    const MISSION_STATE_COLORS = {
+        IDLE:     { bg: "#1e293b", fg: "#94a3b8" },
+        RUNNING:  { bg: "#1e3a8a", fg: "#93c5fd" },
+        DONE:     { bg: "#064e3b", fg: "#6ee7b7" },
+        STOPPED:  { bg: "#1e293b", fg: "#94a3b8" },
+        FAILED:   { bg: "#7f1d1d", fg: "#fecaca" },
+    };
+
+    function updateMissionUI(d) {
+        const state   = (d.state || "IDLE").toUpperCase();
+        const running = !!d.running;
+        const colors  = MISSION_STATE_COLORS[state] || MISSION_STATE_COLORS.IDLE;
+
+        if (missionStateTag) {
+            missionStateTag.textContent = state;
+            missionStateTag.style.background = colors.bg;
+            missionStateTag.style.color = colors.fg;
+        }
+        if (missionMsgEl) missionMsgEl.textContent = d.message || "";
+        if (missionStartBtn) missionStartBtn.disabled = running;
+        if (missionStopBtn)  missionStopBtn.disabled  = !running;
+
+        updateMissionProgress(d);
+
+        // Also refresh ArUco dropdowns from approach detections
+        const ap = d.approach || {};
+        if (ap.marker_id != null) refreshArucoIdDropdowns([{ id: ap.marker_id }]);
+    }
+
+    missionStartBtn?.addEventListener("click", async () => {
+        const payload = {
+            source_x:   parseFloat(document.getElementById("mSrcX")?.value)   || 0,
+            source_y:   parseFloat(document.getElementById("mSrcY")?.value)   || 0,
+            source_yaw: parseFloat(document.getElementById("mSrcYaw")?.value) || 0,
+            source_id:  parseInt(document.getElementById("mSrcId")?.value)    || 0,
+            dest_x:     parseFloat(document.getElementById("mDstX")?.value)   || 0,
+            dest_y:     parseFloat(document.getElementById("mDstY")?.value)   || 0,
+            dest_yaw:   parseFloat(document.getElementById("mDstYaw")?.value) || 0,
+            dest_id:    parseInt(document.getElementById("mDstId")?.value)    || 1,
+            stop_cm:    parseFloat(document.getElementById("mStopCm")?.value) || 11,
+            early_cm:   parseFloat(document.getElementById("mEarlyCm")?.value)|| 150,
+        };
+
+        const zeroes = payload.source_x === 0 && payload.source_y === 0 &&
+                       payload.dest_x   === 0 && payload.dest_y   === 0;
+        if (zeroes && !confirm("Both source and destination are at (0,0). Continue?")) return;
+
+        try {
+            const resp = await fetch("/api/mission/start", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify(payload),
+            });
+            updateMissionUI(await resp.json());
+        } catch (e) {
+            if (missionMsgEl) missionMsgEl.textContent = `Error: ${e}`;
+        }
+    });
+
+    missionStopBtn?.addEventListener("click", async () => {
+        try {
+            const resp = await fetch("/api/mission/stop", { method: "POST" });
+            updateMissionUI(await resp.json());
+        } catch (_) {}
+    });
+
+    // Also refresh dropdowns whenever camera detections update
+    setInterval(async () => {
+        try {
+            const resp = await fetch("/api/camera/status");
+            const st = await resp.json();
+            if (Array.isArray(st.detections)) refreshArucoIdDropdowns(st.detections);
+        } catch (_) {}
+    }, 2000);
+
+    // Poll mission status at 5 Hz
+    setInterval(async () => {
+        try {
+            const resp = await fetch("/api/mission/status");
+            updateMissionUI(await resp.json());
+        } catch (_) {}
+    }, 200);
+
 })();

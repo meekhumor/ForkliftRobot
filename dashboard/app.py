@@ -431,6 +431,8 @@ def api_motor():
             aruco_approach.stop("Manual control override")
         if auto_dock.running():
             auto_dock.stop("Manual control override")
+        if mission.running():
+            mission.stop("Manual control override")
 
     if not action and (left is None or right is None):
         return jsonify(success=False, error="Missing action 'a' or drive values 'l','r'"), 400
@@ -456,6 +458,7 @@ def api_estop():
     # 0. Abort all autonomous pipelines
     aruco_approach.stop("EMERGENCY STOP")
     auto_dock.stop("EMERGENCY STOP")
+    mission.stop("EMERGENCY STOP")
 
     # 1. Direct hardware stop on ESP32
     ok, msg = send_esp32_cmd("X")
@@ -1554,7 +1557,9 @@ class ArucoApproach:
     TICK_S            = 0.10   # control loop period
     STALE_FRAME_S     = 0.50   # treat older frames as "no detection"
     ALIGN_DEG         = 5.0    # bearing threshold before driving
-    ALIGN_SPEED       = 60     # PWM for in-place rotation
+    ALIGN_SPEED_L     = 75     # left-turn PWM (higher — hardware bias makes left slower)
+    ALIGN_SPEED_R     = 60     # right-turn PWM
+    ALIGN_SPEED       = 60     # kept for scan; alignment uses L/R above
     DRIVE_SPEED       = 90     # PWM for forward approach
     SLOW_SPEED        = 55     # PWM when < SLOW_CM from target
     SLOW_CM           = 40.0   # distance at which we slow down
@@ -1570,20 +1575,25 @@ class ArucoApproach:
         self.lock = threading.Lock()
         self.thread = None
         self._stop_requested = False
-        self.state = "IDLE"
-        self.message = "Idle"
-        self.stop_cm = 11.0
-        self.last_det = {}
-        self.esp_errors = 0
+        self.state       = "IDLE"
+        self.message     = "Idle"
+        self.stop_cm     = 11.0
+        self.target_id   = None
+        self.lift_action = "raise"
+        self.last_det    = {}
+        self.esp_errors  = 0
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
 
-    def start(self, stop_cm: float = 15.0):
+    def start(self, stop_cm: float = 11.0, target_id: int = None,
+              lift_action: str = "raise"):
         with self.lock:
             if self.running():
                 raise RuntimeError("Auto-approach already running")
-            self.stop_cm = float(stop_cm)
+            self.stop_cm     = float(stop_cm)
+            self.target_id   = target_id    # None = any marker
+            self.lift_action = lift_action  # "raise" or "lower"
             self._stop_requested = False
             self.esp_errors = 0
             self.last_det = {}
@@ -1626,9 +1636,14 @@ class ArucoApproach:
                 with self.camera.lock:
                     self.camera.last_client_time = tick_start
                     fresh = (tick_start - self.camera.last_frame_time) <= self.STALE_FRAME_S
-                    detections = list(self.camera.detections) if fresh else []
+                    raw_dets = list(self.camera.detections) if fresh else []
                 if not self.camera.running:
                     self.camera.start()
+
+                # Filter by target marker ID if specified
+                with self.lock:
+                    tid = self.target_id
+                detections = [d for d in raw_dets if tid is None or d.get("id") == tid]
 
                 if not fresh or not detections:
                     search_elapsed += self.TICK_S
@@ -1695,16 +1710,21 @@ class ArucoApproach:
                         if abs(fc_bearing) <= self.FINAL_ALIGN_DEG:
                             send_esp32_drive(0, 0)
                             break
-                        if fc_bearing > 0:
-                            send_esp32_drive(self.ALIGN_SPEED, -self.ALIGN_SPEED)
-                        else:
-                            send_esp32_drive(-self.ALIGN_SPEED, self.ALIGN_SPEED)
+                        if fc_bearing > 0:   # turn right (fast side)
+                            send_esp32_drive(self.ALIGN_SPEED_R, -self.ALIGN_SPEED_R)
+                        else:                # turn left (slow side — more power)
+                            send_esp32_drive(-self.ALIGN_SPEED_L, self.ALIGN_SPEED_L)
                         with self.lock:
                             self.state   = "CENTERING"
                             self.message = f"Final centre — {fc_bearing:+.1f}°"
                         time.sleep(self.TICK_S)
 
-                    # ── Raise fork for LIFT_DURATION_S seconds ───────────────
+                    # ── Raise or lower fork for LIFT_DURATION_S seconds ─────
+                    with self.lock:
+                        lift_cmd  = "UP"   if self.lift_action == "raise" else "DOWN"
+                        lift_verb = "Raising" if lift_cmd == "UP" else "Lowering"
+                        done_msg  = "fork raised" if lift_cmd == "UP" else "fork lowered"
+
                     lift_start = time.time()
                     while True:
                         with self.lock:
@@ -1713,26 +1733,26 @@ class ArucoApproach:
                         elapsed = time.time() - lift_start
                         if elapsed >= self.LIFT_DURATION_S:
                             break
-                        send_esp32_cmd("UP", self.LIFT_SPEED)
+                        send_esp32_cmd(lift_cmd, self.LIFT_SPEED)
                         remaining = self.LIFT_DURATION_S - elapsed
                         with self.lock:
                             self.state   = "LIFTING"
-                            self.message = f"Raising fork — {remaining:.1f}s"
-                        time.sleep(0.25)   # keepalive well within 800 ms watchdog
+                            self.message = f"{lift_verb} fork — {remaining:.1f}s"
+                        time.sleep(0.25)
 
-                    send_esp32_cmd("LS")   # stop lift motor
+                    send_esp32_cmd("LS")
                     with self.lock:
                         self.state   = "DONE"
-                        self.message = f"Docked at {forward:.0f} cm — fork raised"
+                        self.message = f"Docked at {forward:.0f} cm — {done_msg}"
                     break
 
-                # ── Phase 1: align ───────────────────────────────────────────
+                # ── Phase 1: align (bias-corrected speeds) ───────────────────
                 if abs(bearing) > self.ALIGN_DEG:
-                    if bearing > 0:   # marker to the right → turn right
-                        left, right = self.ALIGN_SPEED, -self.ALIGN_SPEED
+                    if bearing > 0:   # marker right → turn right (fast side)
+                        left, right = self.ALIGN_SPEED_R, -self.ALIGN_SPEED_R
                         direction = "right"
-                    else:             # marker to the left → turn left
-                        left, right = -self.ALIGN_SPEED, self.ALIGN_SPEED
+                    else:             # marker left → turn left (slow side, more power)
+                        left, right = -self.ALIGN_SPEED_L, self.ALIGN_SPEED_L
                         direction = "left"
                     ok, _ = send_esp32_drive(left, right)
                     with self.lock:
@@ -1767,6 +1787,8 @@ class ArucoApproach:
                 "state":        self.state,
                 "message":      self.message,
                 "stop_cm":      self.stop_cm,
+                "target_id":    self.target_id,
+                "lift_action":  self.lift_action,
                 "bearing_deg":  self.last_det.get("bearing_deg"),
                 "forward_cm":   self.last_det.get("forward_cm"),
                 "distance_cm":  self.last_det.get("distance_cm"),
@@ -2003,6 +2025,233 @@ def api_autodock_stop():
 @app.route("/api/autodock/status", methods=["GET"])
 def api_autodock_status():
     return jsonify(success=True, **auto_dock.status())
+
+
+# =============================================================================
+# MISSION PIPELINE  (pick-and-place: source → pickup → destination → drop)
+# =============================================================================
+
+class MissionPipeline:
+    """Full pick-and-place: navigate to source → ArUco approach + raise →
+    navigate to destination → ArUco approach + lower.
+
+    Steps (reflected in `step_idx`):
+      0  GO_TO_SOURCE
+      1  PICKUP
+      2  GO_TO_DEST
+      3  DROP
+      4  DONE  (terminal)
+    """
+
+    STEP_NAMES = ["GO_TO_SOURCE", "PICKUP", "GO_TO_DEST", "DROP"]
+    ARUCO_EARLY_CM = 150.0
+
+    def __init__(self, camera, approach: ArucoApproach):
+        self.camera   = camera
+        self.approach = approach
+        self.lock     = threading.Lock()
+        self.thread   = None
+        self._stop_requested = False
+        self._nav_proc       = None
+        self.state     = "IDLE"
+        self.message   = "Idle"
+        self.step      = ""
+        self.step_idx  = -1
+        self.completed = []
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def status(self):
+        with self.lock:
+            return {
+                "running":    self.running(),
+                "state":      self.state,
+                "message":    self.message,
+                "step":       self.step,
+                "step_idx":   self.step_idx,
+                "completed":  list(self.completed),
+                "approach":   self.approach.status(),
+            }
+
+    def start(self, source_goal: dict, source_id: int,
+              dest_goal: dict,   dest_id: int,
+              stop_cm: float = 11.0, early_cm: float = ARUCO_EARLY_CM):
+        with self.lock:
+            if self.running():
+                raise RuntimeError("Mission already running")
+            self._source_goal = source_goal
+            self._source_id   = int(source_id)
+            self._dest_goal   = dest_goal
+            self._dest_id     = int(dest_id)
+            self._stop_cm     = float(stop_cm)
+            self._early_cm    = float(early_cm)
+            self._stop_requested = False
+            self.step      = "GO_TO_SOURCE"
+            self.step_idx  = 0
+            self.completed = []
+            self.state     = "RUNNING"
+            self.message   = "Mission starting…"
+            self.camera.set_aruco_enabled(True)
+            self.camera.start()
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+
+    def stop(self, reason: str = "Stopped by user"):
+        with self.lock:
+            self._stop_requested = True
+            self.state   = "STOPPED"
+            self.message = reason
+        proc = self._nav_proc
+        if proc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        send_esp32_cmd("S")
+        if self.approach.running():
+            self.approach.stop(reason)
+
+    def _navigate(self, goal: dict, target_id: int) -> bool:
+        """Send nav goal subprocess; return True when goal reached / ArUco found."""
+        qz = math.sin(goal["yaw"] / 2.0)
+        qw = math.cos(goal["yaw"] / 2.0)
+        goal_msg = {
+            "pose": {
+                "header": {"frame_id": "map"},
+                "pose": {
+                    "position":    {"x": goal["x"], "y": goal["y"], "z": 0.0},
+                    "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw},
+                }
+            }
+        }
+        command = (
+            f"source {ROS_SETUP} && source {WS_SETUP} && "
+            f"ros2 action send_goal /navigate_to_pose "
+            f"nav2_msgs/action/NavigateToPose {shlex.quote(json.dumps(goal_msg))}"
+        )
+        proc = subprocess.Popen(
+            ["bash", "-lc", command],
+            cwd=str(PROJECT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        with self.lock:
+            self._nav_proc = proc
+
+        while True:
+            with self.lock:
+                if self._stop_requested:
+                    proc.kill()
+                    return False
+            if proc.poll() is not None:
+                return True
+            # Early trigger: target marker seen within range
+            with self.camera.lock:
+                fresh = (time.time() - self.camera.last_frame_time) <= 0.5
+                dets  = list(self.camera.detections) if fresh else []
+            matches = [d for d in dets if d.get("id") == target_id]
+            if matches:
+                dist = matches[0].get("distance_cm") or 9999
+                if dist < self._early_cm:
+                    proc.kill()
+                    send_esp32_cmd("S")
+                    return True
+            time.sleep(0.3)
+
+    def _do_approach(self, target_id: int, lift_action: str) -> bool:
+        """Run ArUco approach; return True on DONE, False on FAILED/STOPPED."""
+        if self.approach.running():
+            self.approach.stop("Mission taking over")
+            time.sleep(0.3)
+        self.approach.start(
+            stop_cm=self._stop_cm,
+            target_id=target_id,
+            lift_action=lift_action,
+        )
+        while self.approach.running():
+            with self.lock:
+                if self._stop_requested:
+                    self.approach.stop("Mission aborted")
+                    return False
+            a = self.approach.status()
+            with self.lock:
+                self.message = a["message"]
+            time.sleep(0.1)
+        return self.approach.status()["state"] == "DONE"
+
+    def _loop(self):
+        try:
+            steps = [
+                ("GO_TO_SOURCE", 0, lambda: self._navigate(self._source_goal, self._source_id)),
+                ("PICKUP",       1, lambda: self._do_approach(self._source_id, "raise")),
+                ("GO_TO_DEST",   2, lambda: self._navigate(self._dest_goal,   self._dest_id)),
+                ("DROP",         3, lambda: self._do_approach(self._dest_id,   "lower")),
+            ]
+
+            for step_name, idx, action in steps:
+                with self.lock:
+                    if self._stop_requested:
+                        return
+                    self.step     = step_name
+                    self.step_idx = idx
+                    self.message  = f"Step {idx+1}/4: {step_name.replace('_', ' ').title()}…"
+
+                if not action():
+                    return   # stopped or failed — stop() already set state
+
+                with self.lock:
+                    self.completed.append(step_name)
+
+            with self.lock:
+                self.step     = "DONE"
+                self.step_idx = 4
+                self.state    = "DONE"
+                self.message  = "Mission complete — box delivered!"
+
+        except Exception as exc:
+            with self.lock:
+                self.state   = "FAILED"
+                self.message = str(exc)
+
+
+mission = MissionPipeline(csi_camera, aruco_approach)
+
+
+@app.route("/api/mission/start", methods=["POST"])
+def api_mission_start():
+    data = request.get_json() or {}
+    try:
+        mission.start(
+            source_goal = {
+                "x":   float(data.get("source_x",   0.0)),
+                "y":   float(data.get("source_y",   0.0)),
+                "yaw": float(data.get("source_yaw", 0.0)),
+            },
+            source_id  = int(data.get("source_id",  0)),
+            dest_goal  = {
+                "x":   float(data.get("dest_x",   0.0)),
+                "y":   float(data.get("dest_y",   0.0)),
+                "yaw": float(data.get("dest_yaw", 0.0)),
+            },
+            dest_id    = int(data.get("dest_id",    1)),
+            stop_cm    = float(data.get("stop_cm",  11.0)),
+            early_cm   = float(data.get("early_cm", MissionPipeline.ARUCO_EARLY_CM)),
+        )
+    except RuntimeError as exc:
+        return jsonify(success=False, error=str(exc)), 409
+    return jsonify(success=True, **mission.status())
+
+
+@app.route("/api/mission/stop", methods=["POST"])
+def api_mission_stop():
+    mission.stop("Stopped by user")
+    return jsonify(success=True, **mission.status())
+
+
+@app.route("/api/mission/status", methods=["GET"])
+def api_mission_status():
+    return jsonify(success=True, **mission.status())
 
 
 if __name__ == "__main__":

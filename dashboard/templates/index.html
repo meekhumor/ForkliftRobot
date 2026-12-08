@@ -419,6 +419,111 @@
       </p>
     </section>
 
+    <!-- PANEL: MISSION CONTROL — PICK & PLACE -->
+    <section class="panel" id="missionPanel" style="grid-column: 1 / -1;">
+      <div class="panel-heading">
+        <div>
+          <h2>Mission Control — Pick &amp; Place</h2>
+          <p>Set initial pose → source → destination → bot navigates, picks up and drops automatically</p>
+        </div>
+        <span class="tag" id="missionStateTag" style="background:#1e293b;color:#94a3b8;">IDLE</span>
+      </div>
+
+      <!-- PROGRESS BAR -->
+      <div style="display:flex;align-items:center;gap:0;margin-bottom:16px;overflow-x:auto;">
+        <div class="mission-step" id="mstep0">
+          <div class="mission-step-icon">1</div>
+          <div class="mission-step-label">Going to<br>Source</div>
+        </div>
+        <div class="mission-step-line" id="mline0"></div>
+        <div class="mission-step" id="mstep1">
+          <div class="mission-step-icon">2</div>
+          <div class="mission-step-label">Pickup<br>Done</div>
+        </div>
+        <div class="mission-step-line" id="mline1"></div>
+        <div class="mission-step" id="mstep2">
+          <div class="mission-step-icon">3</div>
+          <div class="mission-step-label">Going to<br>Destination</div>
+        </div>
+        <div class="mission-step-line" id="mline2"></div>
+        <div class="mission-step" id="mstep3">
+          <div class="mission-step-icon">4</div>
+          <div class="mission-step-label">Box<br>Dropped</div>
+        </div>
+      </div>
+
+      <!-- CONFIG GRID -->
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-bottom:14px;">
+
+        <!-- SOURCE -->
+        <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:14px;">
+          <div style="font-size:12px;font-weight:700;color:#38bdf8;margin-bottom:10px;text-transform:uppercase;">📦 Source (Pickup)</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:10px;">
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">X (m)</label>
+              <input id="mSrcX" type="number" step="0.05" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Y (m)</label>
+              <input id="mSrcY" type="number" step="0.05" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Yaw (rad)</label>
+              <input id="mSrcYaw" type="number" step="0.1" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <label style="font-size:12px;color:var(--muted);">ArUco ID:</label>
+            <select id="mSrcId" style="flex:1;padding:7px 10px;border-radius:6px;background:#1e293b;border:1px solid #334155;color:inherit;font-size:13px;">
+              <option value="0">ID 0</option>
+            </select>
+            <button id="mSrcFromMapBtn" class="button" style="padding:5px 10px;font-size:11px;" title="Use current nav goal as source">From Map</button>
+          </div>
+        </div>
+
+        <!-- DESTINATION -->
+        <div style="background:#0f172a;border:1px solid #1e293b;border-radius:10px;padding:14px;">
+          <div style="font-size:12px;font-weight:700;color:#34d399;margin-bottom:10px;text-transform:uppercase;">🏁 Destination (Drop)</div>
+          <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;margin-bottom:10px;">
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">X (m)</label>
+              <input id="mDstX" type="number" step="0.05" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Y (m)</label>
+              <input id="mDstY" type="number" step="0.05" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:3px;">Yaw (rad)</label>
+              <input id="mDstYaw" type="number" step="0.1" value="0.0" style="width:100%;padding:7px 8px;border-radius:6px;border:1px solid #334155;background:#0a0f1e;color:inherit;box-sizing:border-box;">
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <label style="font-size:12px;color:var(--muted);">ArUco ID:</label>
+            <select id="mDstId" style="flex:1;padding:7px 10px;border-radius:6px;background:#1e293b;border:1px solid #334155;color:inherit;font-size:13px;">
+              <option value="1">ID 1</option>
+            </select>
+            <button id="mDstFromMapBtn" class="button" style="padding:5px 10px;font-size:11px;" title="Use current nav goal as destination">From Map</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- OPTIONS + ACTIONS -->
+      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px;">
+        <label style="font-size:12px;color:var(--muted);">Stop dist (cm):</label>
+        <input id="mStopCm" type="number" min="5" max="100" step="1" value="11"
+               style="width:68px;padding:5px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:13px;">
+        <label style="font-size:12px;color:var(--muted);margin-left:8px;">ArUco trigger (cm):</label>
+        <input id="mEarlyCm" type="number" min="20" max="400" step="10" value="150"
+               style="width:72px;padding:5px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:13px;">
+        <button id="missionStartBtn" class="button" style="padding:8px 24px;font-size:14px;font-weight:700;background:#2563eb;color:white;margin-left:8px;">▶ Run Mission</button>
+        <button id="missionStopBtn"  class="button" style="padding:8px 24px;font-size:14px;font-weight:700;background:#7f1d1d;color:#fecaca;" disabled>■ Abort</button>
+      </div>
+
+      <!-- STATUS -->
+      <div id="missionMsg" style="font-size:13px;color:var(--muted);min-height:20px;padding:4px 0;"></div>
+    </section>
+
     <!-- PANEL 5: DETECTED BOXES -->
     <section class="panel">
       <div class="panel-heading">
