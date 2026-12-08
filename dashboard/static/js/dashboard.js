@@ -1760,4 +1760,121 @@
         } catch (_) {}
     }, 200);
 
+    // -------------------------------------------------------------------------
+    // Auto-Dock Pipeline
+    // -------------------------------------------------------------------------
+    const autoDockStartBtn    = document.getElementById("autoDockStartBtn");
+    const autoDockStopBtn     = document.getElementById("autoDockStopBtn");
+    const autoDockStateTag    = document.getElementById("autoDockStateTag");
+    const autoDockPhaseEl     = document.getElementById("autoDockPhase");
+    const autoDockNavInfoEl   = document.getElementById("autoDockNavInfo");
+    const autoDockDistEl      = document.getElementById("autoDockDist");
+    const autoDockBearingEl   = document.getElementById("autoDockBearing");
+    const autoDockStopInfoEl  = document.getElementById("autoDockStopInfo");
+    const autoDockMsgEl       = document.getElementById("autoDockMsg");
+    const autoDockGoalDisplay = document.getElementById("autoDockGoalDisplay");
+
+    const DOCK_STATE_COLORS = {
+        IDLE:        { bg: "#1e293b", fg: "#94a3b8" },
+        NAVIGATING:  { bg: "#1e3a8a", fg: "#93c5fd" },
+        SEARCHING:   { bg: "#78350f", fg: "#fcd34d" },
+        APPROACHING: { bg: "#064e3b", fg: "#6ee7b7" },
+        ALIGNING:    { bg: "#1e3a8a", fg: "#93c5fd" },
+        CENTERING:   { bg: "#312e81", fg: "#c4b5fd" },
+        LIFTING:     { bg: "#7c2d12", fg: "#fdba74" },
+        DONE:        { bg: "#064e3b", fg: "#6ee7b7" },
+        STOPPED:     { bg: "#1e293b", fg: "#94a3b8" },
+        FAILED:      { bg: "#7f1d1d", fg: "#fecaca" },
+    };
+
+    function updateAutoDockUI(d) {
+        const state   = (d.state || "IDLE").toUpperCase();
+        const running = !!d.running;
+        const colors  = DOCK_STATE_COLORS[state] || DOCK_STATE_COLORS.IDLE;
+
+        if (autoDockStateTag) {
+            autoDockStateTag.textContent = state;
+            autoDockStateTag.style.background = colors.bg;
+            autoDockStateTag.style.color = colors.fg;
+        }
+        if (autoDockPhaseEl) autoDockPhaseEl.textContent = state;
+        if (autoDockMsgEl)   autoDockMsgEl.textContent   = d.message || "";
+
+        // Nav goal info
+        const ng = d.nav_goal || {};
+        if (autoDockNavInfoEl && ng.x != null) {
+            autoDockNavInfoEl.textContent = `(${ng.x.toFixed(1)}, ${ng.y.toFixed(1)})`;
+        }
+
+        // ArUco telemetry (from nested approach status)
+        const ap = d.approach || {};
+        if (autoDockDistEl)    autoDockDistEl.textContent    = ap.forward_cm    != null ? `${ap.forward_cm.toFixed(0)} cm`    : "— cm";
+        if (autoDockBearingEl) autoDockBearingEl.textContent = ap.bearing_deg   != null ? `${ap.bearing_deg > 0 ? "+" : ""}${ap.bearing_deg.toFixed(1)}°` : "—°";
+        if (autoDockStopInfoEl) autoDockStopInfoEl.textContent = d.stop_cm != null ? `${d.stop_cm} cm` : "— cm";
+
+        if (autoDockStartBtn) autoDockStartBtn.disabled = running;
+        if (autoDockStopBtn)  autoDockStopBtn.disabled  = !running;
+    }
+
+    // Keep goal display in sync with the nav goal inputs on the navigation panel
+    function syncAutoDockGoalDisplay() {
+        const x   = parseFloat(document.getElementById("nav-x")?.value);
+        const y   = parseFloat(document.getElementById("nav-y")?.value);
+        const yaw = parseFloat(document.getElementById("nav-yaw")?.value);
+        if (autoDockGoalDisplay) {
+            if (!isNaN(x) && !isNaN(y)) {
+                const deg = isNaN(yaw) ? 0 : (yaw * 180 / Math.PI).toFixed(0);
+                autoDockGoalDisplay.textContent = `X ${x.toFixed(2)} m, Y ${y.toFixed(2)} m, ${deg}°`;
+            } else {
+                autoDockGoalDisplay.textContent = "— not set —";
+            }
+        }
+    }
+
+    // Update goal display whenever nav inputs change
+    ["nav-x", "nav-y", "nav-yaw"].forEach(id => {
+        document.getElementById(id)?.addEventListener("input", syncAutoDockGoalDisplay);
+        document.getElementById(id)?.addEventListener("change", syncAutoDockGoalDisplay);
+    });
+    syncAutoDockGoalDisplay();
+
+    autoDockStartBtn?.addEventListener("click", async () => {
+        const x       = parseFloat(document.getElementById("nav-x")?.value) || 0.0;
+        const y       = parseFloat(document.getElementById("nav-y")?.value) || 0.0;
+        const yaw     = parseFloat(document.getElementById("nav-yaw")?.value) || 0.0;
+        const stopCm  = parseFloat(document.getElementById("autoDockStopCm")?.value) || 11.0;
+        const earlyCm = parseFloat(document.getElementById("autoDockEarlyCm")?.value) || 150.0;
+
+        if (x === 0 && y === 0) {
+            if (!confirm("Nav goal is (0, 0). Did you set a goal on the map?")) return;
+        }
+
+        try {
+            const resp = await fetch("/api/autodock/start", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ x, y, yaw, stop_cm: stopCm, early_cm: earlyCm }),
+            });
+            updateAutoDockUI(await resp.json());
+        } catch (e) {
+            if (autoDockMsgEl) autoDockMsgEl.textContent = `Error: ${e}`;
+        }
+    });
+
+    autoDockStopBtn?.addEventListener("click", async () => {
+        try {
+            const resp = await fetch("/api/autodock/stop", { method: "POST" });
+            updateAutoDockUI(await resp.json());
+        } catch (_) {}
+    });
+
+    // Poll at 5 Hz
+    setInterval(async () => {
+        try {
+            const resp = await fetch("/api/autodock/status");
+            updateAutoDockUI(await resp.json());
+            syncAutoDockGoalDisplay();
+        } catch (_) {}
+    }, 200);
+
 })();

@@ -425,9 +425,12 @@ def api_motor():
         left   = left  or body.get("left")  or body.get("l")
         right  = right or body.get("right") or body.get("r")
 
-    # Any manual command overrides autonomous alignment
-    if aruco_approach.running() and (action not in (None, "PING") or left is not None):
-        aruco_approach.stop("Manual control override")
+    # Any manual command cancels autonomous pipelines
+    if action not in (None, "PING") or left is not None:
+        if aruco_approach.running():
+            aruco_approach.stop("Manual control override")
+        if auto_dock.running():
+            auto_dock.stop("Manual control override")
 
     if not action and (left is None or right is None):
         return jsonify(success=False, error="Missing action 'a' or drive values 'l','r'"), 400
@@ -450,8 +453,9 @@ def api_motor():
 @app.route("/api/estop", methods=["POST"])
 def api_estop():
     """Emergency Stop: immediately halts all ESP32 motors and stops ROS movement."""
-    # 0. Abort auto-approach (defined later; forward ref is fine at call time)
+    # 0. Abort all autonomous pipelines
     aruco_approach.stop("EMERGENCY STOP")
+    auto_dock.stop("EMERGENCY STOP")
 
     # 1. Direct hardware stop on ESP32
     ok, msg = send_esp32_cmd("X")
@@ -1568,7 +1572,7 @@ class ArucoApproach:
         self._stop_requested = False
         self.state = "IDLE"
         self.message = "Idle"
-        self.stop_cm = 15.0
+        self.stop_cm = 11.0
         self.last_det = {}
         self.esp_errors = 0
 
@@ -1778,7 +1782,7 @@ def api_approach_start():
     if not csi_camera.aruco.available:
         return jsonify(success=False, error=csi_camera.aruco.error or "ArUco not available"), 503
     data = request.get_json() or {}
-    stop_cm = float(data.get("stop_cm", 15.0))
+    stop_cm = float(data.get("stop_cm", 11.0))
     try:
         aruco_approach.start(stop_cm=stop_cm)
     except RuntimeError as exc:
@@ -1795,6 +1799,210 @@ def api_approach_stop():
 @app.route("/api/approach/status", methods=["GET"])
 def api_approach_status():
     return jsonify(success=True, **aruco_approach.status())
+
+
+# =============================================================================
+# AUTO-DOCK PIPELINE  (Nav2 → ArUco approach chained serially)
+# =============================================================================
+
+class AutoDockPipeline:
+    """Run Nav2 navigation then ArUco approach as one continuous pipeline.
+
+    Phase flow:
+      NAVIGATING  – ros2 action send_goal running; ArUco early-trigger watching
+      APPROACHING – approach/align/centre/lift (delegated to ArucoApproach)
+      DONE / FAILED / STOPPED – terminal states mirrored from ArucoApproach
+    """
+
+    ARUCO_EARLY_CM = 150.0   # start approach if ArUco seen within this range
+
+    def __init__(self, camera, approach: ArucoApproach):
+        self.camera   = camera
+        self.approach = approach
+        self.lock     = threading.Lock()
+        self.thread   = None
+        self._stop_requested = False
+        self._nav_proc       = None
+        self.state   = "IDLE"
+        self.message = "Idle"
+        self.nav_goal   = {}
+        self.stop_cm    = 11.0
+        self.early_cm   = self.ARUCO_EARLY_CM
+
+    def running(self):
+        return self.thread is not None and self.thread.is_alive()
+
+    def status(self):
+        with self.lock:
+            return {
+                "state":    self.state,
+                "message":  self.message,
+                "nav_goal": self.nav_goal,
+                "stop_cm":  self.stop_cm,
+                "early_cm": self.early_cm,
+                "running":  self.running(),
+                "approach": self.approach.status(),
+            }
+
+    def start(self, x: float, y: float, yaw: float,
+              stop_cm: float = 11.0, early_cm: float = ARUCO_EARLY_CM):
+        with self.lock:
+            if self.running():
+                raise RuntimeError("Auto-dock already running")
+            self.nav_goal = {"x": x, "y": y, "yaw": yaw}
+            self.stop_cm  = float(stop_cm)
+            self.early_cm = float(early_cm)
+            self._stop_requested = False
+            self.state   = "NAVIGATING"
+            self.message = f"Navigating to ({x:.2f}, {y:.2f})…"
+            self.camera.set_aruco_enabled(True)
+            self.camera.start()
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+
+    def stop(self, reason: str = "Stopped by user"):
+        with self.lock:
+            self._stop_requested = True
+            self.state   = "STOPPED"
+            self.message = reason
+        # kill nav subprocess
+        proc = self._nav_proc
+        if proc:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        # stop motors
+        send_esp32_cmd("S")
+        # stop ArUco approach if running
+        if self.approach.running():
+            self.approach.stop(reason)
+
+    def _loop(self):
+        try:
+            nav = self.nav_goal
+            qz  = math.sin(nav["yaw"] / 2.0)
+            qw  = math.cos(nav["yaw"] / 2.0)
+            goal_msg = {
+                "pose": {
+                    "header": {"frame_id": "map"},
+                    "pose": {
+                        "position":    {"x": nav["x"], "y": nav["y"], "z": 0.0},
+                        "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw},
+                    }
+                }
+            }
+            command = (
+                f"source {ROS_SETUP} && source {WS_SETUP} && "
+                f"ros2 action send_goal /navigate_to_pose "
+                f"nav2_msgs/action/NavigateToPose {shlex.quote(json.dumps(goal_msg))}"
+            )
+            proc = subprocess.Popen(
+                ["bash", "-lc", command],
+                cwd=str(PROJECT),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with self.lock:
+                self._nav_proc = proc
+
+            # ── Phase 1: Wait for nav complete or ArUco early trigger ────────
+            aruco_triggered = False
+            while True:
+                with self.lock:
+                    if self._stop_requested:
+                        proc.kill()
+                        return
+
+                if proc.poll() is not None:         # nav action finished
+                    break
+
+                # ArUco early-trigger check
+                with self.camera.lock:
+                    fresh = (time.time() - self.camera.last_frame_time) <= 0.5
+                    dets  = list(self.camera.detections) if fresh else []
+                if dets:
+                    nearest_cm = dets[0].get("distance_cm") or 9999
+                    if nearest_cm < self.early_cm:
+                        aruco_triggered = True
+                        proc.kill()
+                        # stop robot immediately
+                        send_esp32_cmd("S")
+                        break
+
+                with self.lock:
+                    self.message = (
+                        f"ArUco at {nearest_cm:.0f} cm — switching to approach"
+                        if aruco_triggered else
+                        f"Navigating to ({nav['x']:.1f}, {nav['y']:.1f})…"
+                    )
+                time.sleep(0.3)
+
+            with self.lock:
+                if self._stop_requested:
+                    return
+
+            # ── Phase 2: ArUco approach ──────────────────────────────────────
+            with self.lock:
+                self.state   = "APPROACHING"
+                self.message = "ArUco approach starting…"
+
+            if self.approach.running():
+                self.approach.stop("Auto-dock taking over")
+                time.sleep(0.3)
+
+            self.approach.start(stop_cm=self.stop_cm)
+
+            while self.approach.running():
+                with self.lock:
+                    if self._stop_requested:
+                        self.approach.stop("Auto-dock cancelled")
+                        return
+                a = self.approach.status()
+                with self.lock:
+                    self.state   = a["state"]
+                    self.message = a["message"]
+                time.sleep(0.1)
+
+            # Mirror final approach state
+            a = self.approach.status()
+            with self.lock:
+                self.state   = a["state"]
+                self.message = a["message"]
+
+        except Exception as exc:
+            with self.lock:
+                self.state   = "FAILED"
+                self.message = str(exc)
+
+
+auto_dock = AutoDockPipeline(csi_camera, aruco_approach)
+
+
+@app.route("/api/autodock/start", methods=["POST"])
+def api_autodock_start():
+    data     = request.get_json() or {}
+    x        = float(data.get("x",        0.0))
+    y        = float(data.get("y",        0.0))
+    yaw      = float(data.get("yaw",      0.0))
+    stop_cm  = float(data.get("stop_cm",  11.0))
+    early_cm = float(data.get("early_cm", AutoDockPipeline.ARUCO_EARLY_CM))
+    try:
+        auto_dock.start(x, y, yaw, stop_cm=stop_cm, early_cm=early_cm)
+    except RuntimeError as exc:
+        return jsonify(success=False, error=str(exc)), 409
+    return jsonify(success=True, **auto_dock.status())
+
+
+@app.route("/api/autodock/stop", methods=["POST"])
+def api_autodock_stop():
+    auto_dock.stop("Stopped by user")
+    return jsonify(success=True, **auto_dock.status())
+
+
+@app.route("/api/autodock/status", methods=["GET"])
+def api_autodock_status():
+    return jsonify(success=True, **auto_dock.status())
 
 
 if __name__ == "__main__":
