@@ -2251,6 +2251,39 @@ class MissionPipeline:
         send_esp32_drive(0, 0)
         return False
 
+    def _publish_initial_pose(self, goal: dict):
+        """Tell AMCL the robot's current location so Nav2 plans from the right spot."""
+        x   = goal.get("x",   0.0)
+        y   = goal.get("y",   0.0)
+        yaw = goal.get("yaw", 0.0)
+        qz  = math.sin(yaw / 2.0)
+        qw  = math.cos(yaw / 2.0)
+        msg = {
+            "header": {"frame_id": "map"},
+            "pose": {
+                "pose": {
+                    "position": {"x": x, "y": y, "z": 0.0},
+                    "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw}
+                },
+                "covariance": [
+                    0.25, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.25, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.06
+                ]
+            }
+        }
+        yaml_arg = shlex.quote(json.dumps(msg))
+        cmd = (f"source {ROS_SETUP} && "
+               f"ros2 topic pub --once /initialpose "
+               f"geometry_msgs/msg/PoseWithCovarianceStamped {yaml_arg}")
+        subprocess.Popen(["bash", "-lc", cmd], start_new_session=True)
+        with self.lock:
+            self.message = f"Pose reset at source ({x:.2f}, {y:.2f}) — planning to destination…"
+        time.sleep(1.5)   # give AMCL time to relocalize before nav starts
+
     def _do_approach(self, target_id: int, lift_action: str) -> bool:
         """Run ArUco approach; return True on DONE, False on FAILED/STOPPED."""
         if self.approach.running():
@@ -2278,7 +2311,9 @@ class MissionPipeline:
             steps = [
                 ("GO_TO_SOURCE", 0, lambda: self._navigate(self._source_goal, self._source_id)),
                 ("PICKUP",       1, lambda: self._do_approach(self._source_id, "raise")),
-                ("GO_TO_DEST",   2, lambda: self._navigate(self._dest_goal,   self._dest_id)),
+                # Reset AMCL pose to source location so Nav2 plans from the correct spot
+                ("GO_TO_DEST",   2, lambda: (self._publish_initial_pose(self._source_goal),
+                                             self._navigate(self._dest_goal, self._dest_id))[-1]),
                 ("DROP",         3, lambda: self._do_approach(self._dest_id,   "lower")),
             ]
 
