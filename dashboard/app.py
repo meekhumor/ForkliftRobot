@@ -1833,9 +1833,11 @@ def api_approach_start():
     if not csi_camera.aruco.available:
         return jsonify(success=False, error=csi_camera.aruco.error or "ArUco not available"), 503
     data = request.get_json() or {}
-    stop_cm = float(data.get("stop_cm", 11.0))
+    stop_cm   = float(data.get("stop_cm", 11.0))
+    raw_id    = data.get("target_id")
+    target_id = int(raw_id) if raw_id is not None else None
     try:
-        aruco_approach.start(stop_cm=stop_cm)
+        aruco_approach.start(stop_cm=stop_cm, target_id=target_id)
     except RuntimeError as exc:
         return jsonify(success=False, error=str(exc)), 409
     return jsonify(success=True, **aruco_approach.status())

@@ -1723,11 +1723,13 @@
 
     approachStartBtn?.addEventListener("click", async () => {
         const stopCm = parseFloat(document.getElementById("approachStopCm")?.value) || 15;
+        const rawId  = document.getElementById("approachTargetId")?.value;
+        const targetId = (rawId !== "" && rawId != null) ? Number(rawId) : null;
         try {
             const resp = await fetch("/api/approach/start", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ stop_cm: stopCm }),
+                body: JSON.stringify({ stop_cm: stopCm, target_id: targetId }),
             });
             updateApproachUI(await resp.json());
         } catch (e) {
@@ -1878,7 +1880,38 @@
     const missionStateTag = document.getElementById("missionStateTag");
     const missionMsgEl    = document.getElementById("missionMsg");
 
-    const MISSION_STEPS = ["GO_TO_SOURCE", "PICKUP", "GO_TO_DEST", "DROP"];
+    // 8 fine-grained substeps — derived from (mission.step + approach.state)
+    // substep 0–3: source side  |  substep 4–7: dest side
+    const SUBSTEP_LABELS = [
+        "Going to Source",   // 0
+        "Source Detected",   // 1
+        "Aligning Source",   // 2
+        "Raising Fork",      // 3
+        "Going to Dest",     // 4
+        "Dest Detected",     // 5
+        "Aligning Dest",     // 6
+        "Lowering Fork",     // 7
+    ];
+
+    function missionSubstep(d) {
+        // Returns the current substep index (0–7) or -1 if idle
+        const step = d.step || "";
+        const ap   = (d.approach || {}).state || "IDLE";
+        if (step === "GO_TO_SOURCE")  return 0;
+        if (step === "PICKUP") {
+            if (ap === "LIFTING")                       return 3;
+            if (["APPROACHING","CENTERING"].includes(ap)) return 2;
+            return 1;   // ALIGNING, SEARCHING → detected, trying to align
+        }
+        if (step === "GO_TO_DEST")    return 4;
+        if (step === "DROP") {
+            if (ap === "LIFTING")                       return 7;
+            if (["APPROACHING","CENTERING"].includes(ap)) return 6;
+            return 5;
+        }
+        if (step === "DONE")          return 8;   // past last substep
+        return -1;
+    }
 
     // Populate ArUco ID dropdowns from camera detections
     function refreshArucoIdDropdowns(detections) {
@@ -1940,23 +1973,22 @@
     });
 
     function updateMissionProgress(d) {
-        const completed  = d.completed  || [];
-        const stepIdx    = d.step_idx   ?? -1;
-        const isRunning  = !!d.running;
-        const isDone     = d.state === "DONE";
+        const isRunning = !!d.running;
+        const isDone    = d.state === "DONE";
+        const cur       = isDone ? 8 : (isRunning ? missionSubstep(d) : -1);
 
-        MISSION_STEPS.forEach((name, i) => {
+        for (let i = 0; i < 8; i++) {
             const stepEl = document.getElementById(`mstep${i}`);
             const lineEl = document.getElementById(`mline${i}`);
-            if (!stepEl) return;
+            if (!stepEl) continue;
 
-            const done   = completed.includes(name) || (isDone && i < 4);
-            const active = !done && isRunning && i === stepIdx;
+            const done   = isDone || cur > i;
+            const active = !done && isRunning && cur === i;
 
             stepEl.classList.toggle("done",   done);
             stepEl.classList.toggle("active", active);
-            if (lineEl) lineEl.classList.toggle("done", done || (isRunning && i < stepIdx));
-        });
+            if (lineEl) lineEl.classList.toggle("done", done || (isRunning && cur > i));
+        }
     }
 
     const MISSION_STATE_COLORS = {

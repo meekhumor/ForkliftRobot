@@ -340,6 +340,18 @@
         <label style="font-size:12px;color:var(--muted);">Stop distance (cm):</label>
         <input id="approachStopCm" type="number" min="5" max="200" step="1" value="15"
                style="width:80px;padding:5px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:13px;">
+        <label style="font-size:12px;color:var(--muted);">ArUco ID:</label>
+        <select id="approachTargetId" style="padding:5px 10px;border-radius:6px;background:#1e293b;border:1px solid #334155;color:inherit;font-size:13px;">
+          <option value="">Any</option>
+          <option value="0">ID 0</option>
+          <option value="1">ID 1</option>
+          <option value="2">ID 2</option>
+          <option value="3">ID 3</option>
+          <option value="4">ID 4</option>
+          <option value="5">ID 5</option>
+          <option value="6">ID 6</option>
+          <option value="7">ID 7</option>
+        </select>
         <button id="approachStartBtn" class="button" style="padding:6px 18px;font-size:13px;background:#059669;color:white;">▶ Start</button>
         <button id="approachStopBtn"  class="button" style="padding:6px 18px;font-size:13px;background:#7f1d1d;color:#fecaca;" disabled>■ Stop</button>
       </div>
@@ -429,8 +441,8 @@
         <span class="tag" id="missionStateTag" style="background:#1e293b;color:#94a3b8;">IDLE</span>
       </div>
 
-      <!-- PROGRESS BAR -->
-      <div style="display:flex;align-items:center;gap:0;margin-bottom:16px;overflow-x:auto;">
+      <!-- PROGRESS BAR — 8 substeps -->
+      <div style="display:flex;align-items:center;gap:0;margin-bottom:16px;overflow-x:auto;padding-bottom:4px;">
         <div class="mission-step" id="mstep0">
           <div class="mission-step-icon">1</div>
           <div class="mission-step-label">Going to<br>Source</div>
@@ -438,17 +450,37 @@
         <div class="mission-step-line" id="mline0"></div>
         <div class="mission-step" id="mstep1">
           <div class="mission-step-icon">2</div>
-          <div class="mission-step-label">Pickup<br>Done</div>
+          <div class="mission-step-label">Source<br>Detected</div>
         </div>
         <div class="mission-step-line" id="mline1"></div>
         <div class="mission-step" id="mstep2">
           <div class="mission-step-icon">3</div>
-          <div class="mission-step-label">Going to<br>Destination</div>
+          <div class="mission-step-label">Aligning<br>Source</div>
         </div>
         <div class="mission-step-line" id="mline2"></div>
         <div class="mission-step" id="mstep3">
           <div class="mission-step-icon">4</div>
-          <div class="mission-step-label">Box<br>Dropped</div>
+          <div class="mission-step-label">Raising<br>Fork</div>
+        </div>
+        <div class="mission-step-line" id="mline3"></div>
+        <div class="mission-step" id="mstep4">
+          <div class="mission-step-icon">5</div>
+          <div class="mission-step-label">Going to<br>Dest</div>
+        </div>
+        <div class="mission-step-line" id="mline4"></div>
+        <div class="mission-step" id="mstep5">
+          <div class="mission-step-icon">6</div>
+          <div class="mission-step-label">Dest<br>Detected</div>
+        </div>
+        <div class="mission-step-line" id="mline5"></div>
+        <div class="mission-step" id="mstep6">
+          <div class="mission-step-icon">7</div>
+          <div class="mission-step-label">Aligning<br>Dest</div>
+        </div>
+        <div class="mission-step-line" id="mline6"></div>
+        <div class="mission-step" id="mstep7">
+          <div class="mission-step-icon">8</div>
+          <div class="mission-step-label">Lowering<br>Fork</div>
         </div>
       </div>
 
