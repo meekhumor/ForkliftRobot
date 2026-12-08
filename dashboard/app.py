@@ -1557,9 +1557,7 @@ class ArucoApproach:
     TICK_S            = 0.10   # control loop period
     STALE_FRAME_S     = 0.50   # treat older frames as "no detection"
     ALIGN_DEG         = 5.0    # bearing threshold before driving
-    ALIGN_SPEED_L     = 67     # left-turn PWM (higher — hardware bias makes left slower)
-    ALIGN_SPEED_R     = 60     # right-turn PWM
-    ALIGN_SPEED       = 60     # kept for scan; alignment uses L/R above
+    ALIGN_SPEED       = 60     # PWM for alignment turns (both directions)
     DRIVE_SPEED       = 90     # PWM for forward approach
     SLOW_SPEED        = 55     # PWM when < SLOW_CM from target
     SLOW_CM           = 40.0   # distance at which we slow down
@@ -1737,10 +1735,10 @@ class ArucoApproach:
                         if abs(fc_bearing) <= self.FINAL_ALIGN_DEG:
                             send_esp32_drive(0, 0)
                             break
-                        if fc_bearing > 0:   # turn right (fast side)
-                            send_esp32_drive(self.ALIGN_SPEED_R, -self.ALIGN_SPEED_R)
-                        else:                # turn left (slow side — more power)
-                            send_esp32_drive(-self.ALIGN_SPEED_L, self.ALIGN_SPEED_L)
+                        if fc_bearing > 0:
+                            send_esp32_drive(self.ALIGN_SPEED, -self.ALIGN_SPEED)
+                        else:
+                            send_esp32_drive(-self.ALIGN_SPEED, self.ALIGN_SPEED)
                         with self.lock:
                             self.state   = "CENTERING"
                             self.message = f"Final centre — {fc_bearing:+.1f}°"
@@ -1773,13 +1771,13 @@ class ArucoApproach:
                         self.message = f"Docked at {forward:.0f} cm — {done_msg}"
                     break
 
-                # ── Phase 1: align (bias-corrected speeds) ───────────────────
+                # ── Phase 1: align ───────────────────────────────────────────
                 if abs(bearing) > self.ALIGN_DEG:
-                    if bearing > 0:   # marker right → turn right (fast side)
-                        left, right = self.ALIGN_SPEED_R, -self.ALIGN_SPEED_R
+                    if bearing > 0:   # marker to the right → turn right
+                        left, right = self.ALIGN_SPEED, -self.ALIGN_SPEED
                         direction = "right"
-                    else:             # marker left → turn left (slow side, more power)
-                        left, right = -self.ALIGN_SPEED_L, self.ALIGN_SPEED_L
+                    else:             # marker to the left → turn left
+                        left, right = -self.ALIGN_SPEED, self.ALIGN_SPEED
                         direction = "left"
                     ok, _ = send_esp32_drive(left, right)
                     with self.lock:
