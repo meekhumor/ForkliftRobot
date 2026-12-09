@@ -1589,6 +1589,7 @@
     const headerLogsBtn = document.getElementById("headerLogsBtn");
     const closeLogsBtn = document.getElementById("closeLogsBtn");
     const refreshLogsBtn = document.getElementById("refreshLogsBtn");
+    const copyLogBtn = document.getElementById("copyLogBtn");
     const autoRefreshCheckbox = document.getElementById("autoRefreshLogs");
     const logTabs = document.querySelectorAll(".log-tab");
     const logContent = document.getElementById("logContent");
@@ -1597,6 +1598,17 @@
 
     let activeLogName = "slam";
     let logPollTimer = null;
+
+    // debug: prefix → fetch from /api/logs/debug?name=...  otherwise /api/logs?name=...
+    function isDebugLog(name) { return name.startsWith("debug:"); }
+    function debugLogName(name) { return name.slice("debug:".length); }
+
+    function logDisplayTitle(name) {
+        if (!isDebugLog(name)) return `${name}.log — Real-time output`;
+        const n = debugLogName(name);
+        const labels = { nav_debug: "🧭 Nav Debug", esp32_net: "📡 ESP32 Network RTT", api_calls: "🔌 API Calls" };
+        return `${labels[n] || n} — Live in-memory log`;
+    }
 
     function openLogs(targetLog) {
         if (!logsSection) return;
@@ -1630,11 +1642,15 @@
     async function fetchCurrentLog() {
         if (!logContent) return;
         try {
-            const res = await fetch(`/api/logs?name=${encodeURIComponent(activeLogName)}&lines=120`);
-            const data = await res.json();
-            if (logHeaderTitle) {
-                logHeaderTitle.textContent = `${activeLogName}.log — Real-time output`;
+            let url, data;
+            if (isDebugLog(activeLogName)) {
+                url = `/api/logs/debug?name=${encodeURIComponent(debugLogName(activeLogName))}&lines=200`;
+            } else {
+                url = `/api/logs?name=${encodeURIComponent(activeLogName)}&lines=120`;
             }
+            const res = await fetch(url);
+            data = await res.json();
+            if (logHeaderTitle) logHeaderTitle.textContent = logDisplayTitle(activeLogName);
             if (data.success) {
                 logContent.textContent = data.content || "(Log is currently empty)";
                 if (logLinesCount) logLinesCount.textContent = `${data.lines} lines`;
@@ -1642,20 +1658,21 @@
                 logContent.textContent = data.content || data.error || "No log entries found.";
                 if (logLinesCount) logLinesCount.textContent = "0 lines";
             }
-            // Auto scroll to bottom
             logContent.scrollTop = logContent.scrollHeight;
         } catch (err) {
-            logContent.textContent = `Error loading ${activeLogName}.log: ${err.message}`;
+            logContent.textContent = `Error loading ${activeLogName}: ${err.message}`;
         }
     }
 
     function startLogPolling() {
         stopLogPolling();
+        // Debug logs refresh at 1 Hz (live); file logs at 2 s
+        const interval = isDebugLog(activeLogName) ? 1000 : 2000;
         logPollTimer = setInterval(() => {
             if (logsSection && logsSection.style.display !== "none" && autoRefreshCheckbox && autoRefreshCheckbox.checked) {
                 fetchCurrentLog();
             }
-        }, 2000);
+        }, interval);
     }
 
     function stopLogPolling() {
@@ -1670,12 +1687,33 @@
     closeLogsBtn?.addEventListener("click", closeLogs);
     refreshLogsBtn?.addEventListener("click", fetchCurrentLog);
 
+    copyLogBtn?.addEventListener("click", async () => {
+        const text = logContent?.textContent || "";
+        try {
+            await navigator.clipboard.writeText(text);
+            if (copyLogBtn) {
+                const orig = copyLogBtn.textContent;
+                copyLogBtn.textContent = "✓ Copied!";
+                setTimeout(() => { copyLogBtn.textContent = orig; }, 1500);
+            }
+        } catch (_) {
+            // Fallback for browsers without clipboard API
+            const sel = window.getSelection();
+            const range = document.createRange();
+            range.selectNodeContents(logContent);
+            sel.removeAllRanges();
+            sel.addRange(range);
+        }
+    });
+
     logTabs.forEach(tab => {
         tab.addEventListener("click", () => {
             logTabs.forEach(t => t.classList.remove("active"));
             tab.classList.add("active");
             activeLogName = tab.dataset.log;
+            stopLogPolling();      // reset interval for new tab type
             fetchCurrentLog();
+            startLogPolling();
         });
     });
 

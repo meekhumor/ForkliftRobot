@@ -41,6 +41,23 @@ MAP_DIR.mkdir(parents=True, exist_ok=True)
 
 app = Flask(__name__, template_folder="templates", static_folder="static")
 
+# ── In-memory debug ring buffers ──────────────────────────────────────────────
+_debug_rings: dict = {
+    "esp32_net": collections.deque(maxlen=600),   # ESP32 command RTT log
+    "api_calls": collections.deque(maxlen=400),   # Flask API call log
+    "nav_debug": collections.deque(maxlen=600),   # Navigation & mission events
+}
+_debug_lock = threading.Lock()
+
+def _dlog(ring: str, msg: str):
+    """Append one millisecond-precision line to a debug ring buffer."""
+    ms  = int(time.time() * 1000) % 1000
+    ts  = time.strftime("%H:%M:%S") + f".{ms:03d}"
+    with _debug_lock:
+        _debug_rings[ring].append(f"[{ts}]  {msg}")
+
+_api_req_time = threading.local()   # per-thread request start time
+
 # ESP32 Motor Controller Configuration (communicates over phone hotspot)
 esp32_config = {
     "ip": os.environ.get("ESP32_IP", "10.59.210.232"),
@@ -292,27 +309,36 @@ def nuclear_cleanup():
 def send_esp32_cmd(action, speed=70, timeout=0.5):
     """Send manual movement / lift action to the ESP32."""
     url = f"http://{esp32_config['ip']}:{esp32_config['port']}/cmd?a={urllib.parse.quote(str(action))}&s={int(speed)}"
+    t0 = time.time()
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "JetsonDashboard/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
-            # Motor commands confirm online; don't flip offline on a single miss
+            rtt = int((time.time() - t0) * 1000)
             esp32_config["online"] = True
             esp32_config["fail_streak"] = 0
+            _dlog("esp32_net", f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  OK")
             return True, resp.read().decode("utf-8", errors="ignore")
     except Exception as e:
+        rtt = int((time.time() - t0) * 1000)
+        _dlog("esp32_net", f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  FAIL  {e}")
         return False, str(e)
 
 
 def send_esp32_drive(left, right, timeout=0.5):
     """Send continuous left/right speed to the ESP32."""
     url = f"http://{esp32_config['ip']}:{esp32_config['port']}/drive?l={int(left)}&r={int(right)}"
+    t0 = time.time()
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "JetsonDashboard/1.0"})
         with urllib.request.urlopen(req, timeout=timeout) as resp:
+            rtt = int((time.time() - t0) * 1000)
             esp32_config["online"] = True
             esp32_config["fail_streak"] = 0
+            _dlog("esp32_net", f"DRIVE L={left:+4d} R={right:+4d}  RTT={rtt:4d}ms  OK")
             return True, resp.read().decode("utf-8", errors="ignore")
     except Exception as e:
+        rtt = int((time.time() - t0) * 1000)
+        _dlog("esp32_net", f"DRIVE L={left:+4d} R={right:+4d}  RTT={rtt:4d}ms  FAIL  {e}")
         return False, str(e)
 
 
@@ -344,6 +370,26 @@ def poll_esp32_status(timeout=1.2):
 
 
 # ---------------- Web Routes ----------------
+
+# ── API call timing hooks ─────────────────────────────────────────────────────
+# High-frequency endpoints excluded to avoid flooding the api_calls ring.
+_API_LOG_SKIP = {"/api/status", "/api/mission/status", "/api/camera/status",
+                 "/api/logs", "/api/logs/debug", "/api/logs/list",
+                 "/api/camera/stream", "/"}
+
+@app.before_request
+def _before_api():
+    _api_req_time.t = time.time()
+
+@app.after_request
+def _after_api(response):
+    path = request.path
+    if path.startswith("/api/") and path not in _API_LOG_SKIP:
+        dt = int((time.time() - getattr(_api_req_time, "t", time.time())) * 1000)
+        _dlog("api_calls",
+              f"{request.method:<6s} {path:<45s} {response.status_code}  {dt:4d}ms")
+    return response
+
 
 @app.route("/")
 def home():
@@ -831,6 +877,48 @@ def api_logs_list():
     """List available log files."""
     files = sorted([f.stem for f in LOG_DIR.glob("*.log")])
     return jsonify(success=True, logs=files)
+
+
+@app.route("/api/logs/debug", methods=["GET"])
+def api_logs_debug():
+    """Return lines from an in-memory debug ring buffer.
+
+    name: esp32_net | api_calls | nav_debug
+    lines: max lines to return (default 200)
+    """
+    name  = request.args.get("name", "nav_debug").strip()
+    lines = min(int(request.args.get("lines", 200)), 600)
+    if name not in _debug_rings:
+        return jsonify(success=False, error=f"Unknown debug log '{name}'. "
+                       f"Valid: {', '.join(_debug_rings)}"), 404
+    with _debug_lock:
+        entries = list(_debug_rings[name])[-lines:]
+    if not entries:
+        content = f"(no {name} entries yet)"
+    else:
+        # For esp32_net, prepend a live RTT summary
+        if name == "esp32_net":
+            rtts = []
+            fails = 0
+            for e in entries:
+                if "RTT=" in e:
+                    try:
+                        rtts.append(int(e.split("RTT=")[1].split("ms")[0].strip()))
+                    except Exception:
+                        pass
+                if "FAIL" in e:
+                    fails += 1
+            if rtts:
+                header = (f"── ESP32 Network Stats (last {len(entries)} cmds) ──"
+                          f"  min={min(rtts)}ms  avg={sum(rtts)//len(rtts)}ms"
+                          f"  max={max(rtts)}ms  fails={fails}\n"
+                          f"{'─'*60}\n")
+            else:
+                header = "── No ESP32 commands logged yet ──\n"
+            content = header + "\n".join(entries)
+        else:
+            content = "\n".join(entries)
+    return jsonify(success=True, name=name, content=content, lines=len(entries))
 
 
 # ---------------- Nav2 Autonomous Navigation ----------------
@@ -1627,6 +1715,13 @@ class ArucoApproach:
         scan_phase_start = None
         scan_pausing     = False   # True while holding still after a rotation
         scan_pause_start = None
+        _prev_phase      = None   # for phase-transition debug logging
+
+        def _log_phase(new_phase: str, detail: str = ""):
+            nonlocal _prev_phase
+            if new_phase != _prev_phase:
+                _dlog("nav_debug", f"APPROACH PHASE  {_prev_phase} → {new_phase}  {detail}")
+                _prev_phase = new_phase
 
         try:
             while True:
@@ -1699,6 +1794,7 @@ class ArucoApproach:
                         send_esp32_drive(0, 0)
                         msg = f"No marker — scanning in {self.SCAN_WAIT_S - search_elapsed:.1f}s"
 
+                    _log_phase("SEARCHING", msg)
                     with self.lock:
                         self.state = "SEARCHING"
                         self.message = msg
@@ -1722,6 +1818,7 @@ class ArucoApproach:
 
                 # ── Stop condition ───────────────────────────────────────────
                 if forward <= stop_cm:
+                    _log_phase("CENTERING", f"dist={forward:.0f}cm ≤ stop={stop_cm}cm  bearing={bearing:+.1f}°")
                     send_esp32_drive(0, 0)
 
                     # ── Final centering: rotate until bearing ≈ 0 ───────────
@@ -1757,6 +1854,7 @@ class ArucoApproach:
                         lift_verb = "Raising" if lift_cmd == "UP" else "Lowering"
                         done_msg  = "fork raised" if lift_cmd == "UP" else "fork lowered"
 
+                    _log_phase("LIFTING", f"{lift_verb} fork  dur={self.LIFT_DURATION_S}s")
                     lift_start = time.time()
                     while True:
                         with self.lock:
@@ -1792,6 +1890,7 @@ class ArucoApproach:
                     else:
                         left, right = -turn_speed, turn_speed
                     ok, _ = send_esp32_drive(left, right)
+                    _log_phase("ALIGNING", f"bearing={bearing:+.1f}°  dist={forward:.0f}cm")
                     with self.lock:
                         self.state   = "ALIGNING"
                         self.message = f"Aligning — {bearing:+.1f}° (rotating)"
@@ -1802,6 +1901,7 @@ class ArucoApproach:
                     left  = max(-255, min(255, fwd + steer))
                     right = max(-255, min(255, fwd - steer))
                     ok, _ = send_esp32_drive(left, right)
+                    _log_phase("APPROACHING", f"dist={forward:.0f}cm  bearing={bearing:+.1f}°  fwd_pwm={fwd}")
                     with self.lock:
                         self.state   = "APPROACHING"
                         self.message = f"Approaching — {forward:.0f} cm, bearing {bearing:+.1f}°"
@@ -2150,6 +2250,7 @@ class MissionPipeline:
             self.state   = "RUNNING"
             self.message = "Resuming mission…"
             resume_from  = max(0, self.step_idx if self.step_idx >= 0 else 0)
+        _dlog("nav_debug", f"MISSION RESUME  from step_idx={resume_from} ({self.STEP_NAMES[resume_from] if resume_from < len(self.STEP_NAMES) else '?'})")
         self.thread = threading.Thread(
             target=self._loop, kwargs={"start_from": resume_from}, daemon=True
         )
@@ -2157,6 +2258,7 @@ class MissionPipeline:
 
     def stop(self, reason: str = "Stopped by user"):
         was_running = self.running()
+        _dlog("nav_debug", f"MISSION STOP  reason={reason!r}")
         with self.lock:
             self._stop_requested = True
             self.state   = "STOPPED"
@@ -2185,6 +2287,10 @@ class MissionPipeline:
         """Send nav goal subprocess; return True when goal reached / ArUco found."""
         if early_cm is None:
             early_cm = self._src_early_cm
+        _dlog("nav_debug",
+              f"NAV GOAL SENT  target_id={target_id}  "
+              f"goal=({goal['x']:.2f}, {goal['y']:.2f}, yaw={goal['yaw']:.2f})  "
+              f"early_trigger={early_cm:.0f}cm")
         qz = math.sin(goal["yaw"] / 2.0)
         qw = math.cos(goal["yaw"] / 2.0)
         goal_msg = {
@@ -2211,12 +2317,15 @@ class MissionPipeline:
         with self.lock:
             self._nav_proc = proc
 
+        nav_start = time.time()
         while True:
             with self.lock:
                 if self._stop_requested:
                     self._kill_proc_group(proc)
                     return False
             if proc.poll() is not None:
+                elapsed = time.time() - nav_start
+                _dlog("nav_debug", f"NAV GOAL REACHED  target_id={target_id}  elapsed={elapsed:.1f}s → scanning for marker")
                 # Nav goal reached — scan environment for target marker before approach
                 self._scan_for_marker(target_id)
                 return True
@@ -2228,6 +2337,9 @@ class MissionPipeline:
             if matches:
                 dist = matches[0].get("distance_cm") or 9999
                 if dist < early_cm:
+                    elapsed = time.time() - nav_start
+                    _dlog("nav_debug",
+                          f"EARLY TRIGGER  id={target_id}  dist={dist:.0f}cm < {early_cm:.0f}cm  elapsed={elapsed:.1f}s → aborting nav")
                     self._kill_proc_group(proc)
                     send_esp32_cmd("S")
                     return True
@@ -2303,12 +2415,14 @@ class MissionPipeline:
                f"ros2 topic pub --once /initialpose "
                f"geometry_msgs/msg/PoseWithCovarianceStamped {yaml_arg}")
         subprocess.Popen(["bash", "-lc", cmd], start_new_session=True)
+        _dlog("nav_debug", f"INITIAL POSE PUBLISHED  ({x:.2f}, {y:.2f})  yaw={yaw:.2f}  waiting 1.5s for AMCL")
         with self.lock:
             self.message = f"Pose reset at source ({x:.2f}, {y:.2f}) — planning to destination…"
         time.sleep(1.5)   # give AMCL time to relocalize before nav starts
 
     def _do_approach(self, target_id: int, lift_action: str) -> bool:
         """Run ArUco approach; return True on DONE, False on FAILED/STOPPED."""
+        _dlog("nav_debug", f"APPROACH START  target_id={target_id}  lift={lift_action}  stop_cm={self._stop_cm}")
         if self.approach.running():
             self.approach.stop("Mission taking over")
             time.sleep(0.3)
@@ -2327,7 +2441,9 @@ class MissionPipeline:
             with self.lock:
                 self.message = a["message"]
             time.sleep(0.1)
-        return self.approach.status()["state"] == "DONE"
+        result = self.approach.status()["state"] == "DONE"
+        _dlog("nav_debug", f"APPROACH END  target_id={target_id}  success={result}  state={self.approach.status()['state']}")
+        return result
 
     def _loop(self, start_from: int = 0):
         try:
@@ -2350,9 +2466,13 @@ class MissionPipeline:
                     self.step_idx = idx
                     self.message  = f"Step {idx+1}/4: {step_name.replace('_', ' ').title()}…"
 
+                _dlog("nav_debug", f"MISSION STEP  [{idx+1}/4]  {step_name}")
+                step_t = time.time()
                 if not action():
+                    _dlog("nav_debug", f"MISSION STEP FAILED/STOPPED  {step_name}  after {time.time()-step_t:.1f}s")
                     return   # stopped or failed — stop() already set state
 
+                _dlog("nav_debug", f"MISSION STEP DONE  {step_name}  took {time.time()-step_t:.1f}s")
                 with self.lock:
                     self.completed.append(step_name)
 
