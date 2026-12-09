@@ -1748,6 +1748,9 @@ class ArucoApproach:
                             self.message = f"Final centre — {fc_bearing:+.1f}°"
                         time.sleep(self.TICK_S)
 
+                    # Let motors physically stop before lifting
+                    time.sleep(0.5)
+
                     # ── Raise or lower fork for LIFT_DURATION_S seconds ─────
                     with self.lock:
                         lift_cmd  = "UP"   if self.lift_action == "raise" else "DOWN"
