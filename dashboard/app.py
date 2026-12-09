@@ -2499,9 +2499,11 @@ class MissionPipeline:
             steps = [
                 ("GO_TO_SOURCE", 0, lambda: self._navigate(self._source_goal, self._source_id, self._src_early_cm)),
                 ("PICKUP",       1, lambda: self._do_approach(self._source_id, "raise")),
-                # Reset AMCL pose to source location so Nav2 plans from the correct spot
-                ("GO_TO_DEST",   2, lambda: (self._publish_initial_pose(self._source_goal),
-                                             self._navigate(self._dest_goal, self._dest_id, self._dst_early_cm))[-1]),
+                # No AMCL reset here: AMCL + RF2O keep tracking through the pickup, and the
+                # robot is NOT at the source goal pose after early-trigger/scan/approach.
+                # Forcing /initialpose to the source goal (whose yaw can be ~180° off the
+                # real heading) flipped the map pose so forward motion showed as backward.
+                ("GO_TO_DEST",   2, lambda: self._navigate(self._dest_goal, self._dest_id, self._dst_early_cm)),
                 ("DROP",         3, lambda: self._do_approach(self._dest_id,   "lower")),
             ]
 

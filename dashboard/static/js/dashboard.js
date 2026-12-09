@@ -598,7 +598,7 @@
 
                 ctx.save();
                 ctx.translate(rx, ry);
-                ctx.rotate(-yaw + Math.PI); // Aligns the visual forks with the actual forward driving direction
+                ctx.rotate(-yaw); // Local +X (forks + heading line) = ROS base_link +X = robot's real front
 
                 // Robot body (green chassis)
                 ctx.fillStyle = "#10b981";
