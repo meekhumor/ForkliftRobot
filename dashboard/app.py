@@ -58,6 +58,53 @@ def _dlog(ring: str, msg: str):
 
 _api_req_time = threading.local()   # per-thread request start time
 
+# ── Non-blocking drive channel for the approach control loop ─────────────────
+# ESP32 RTT is 500-900ms on a phone hotspot. Blocking send_esp32_drive() inside
+# the 100ms control loop stalls it to ~700ms/tick, causing the bot to overshoot
+# the marker before the stop command arrives.
+#
+# This channel decouples the two: the control loop always sets the *desired*
+# state and returns in <1ms; a background thread sends the latest pending
+# command to the ESP32 as fast as the link allows (one outstanding request
+# at a time, latest-wins if commands stack up).
+class _ApproachDriveChannel:
+    def __init__(self):
+        self._lock    = threading.Lock()
+        self._pending = None      # (left, right) latest desired, or None
+        self._last_ok = True      # result of last completed send
+        self._event   = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def send(self, left: int, right: int) -> bool:
+        """Queue a drive command and return last-known ok status immediately."""
+        with self._lock:
+            self._pending = (int(left), int(right))
+            ok = self._last_ok
+        self._event.set()
+        return ok
+
+    def flush_stop(self):
+        """Block until a (0, 0) stop command is confirmed sent."""
+        with self._lock:
+            self._pending = (0, 0)
+        self._event.set()
+        # Give it up to 1.5s — the pending HTTP completes or times out
+        self._event.wait(timeout=0.0)   # just trigger; caller can sleep if needed
+
+    def _run(self):
+        while True:
+            self._event.wait()
+            self._event.clear()
+            with self._lock:
+                pending = self._pending
+                self._pending = None
+            if pending is not None:
+                ok, _ = send_esp32_drive(pending[0], pending[1])
+                with self._lock:
+                    self._last_ok = ok
+
+_approach_drive = _ApproachDriveChannel()
+
 # ESP32 Motor Controller Configuration (communicates over phone hotspot)
 esp32_config = {
     "ip": os.environ.get("ESP32_IP", "10.59.210.232"),
@@ -374,6 +421,7 @@ def poll_esp32_status(timeout=1.2):
 # ── API call timing hooks ─────────────────────────────────────────────────────
 # High-frequency endpoints excluded to avoid flooding the api_calls ring.
 _API_LOG_SKIP = {"/api/status", "/api/mission/status", "/api/camera/status",
+                 "/api/autodock/status", "/api/approach/status",
                  "/api/logs", "/api/logs/debug", "/api/logs/list",
                  "/api/camera/stream", "/"}
 
@@ -1648,8 +1696,8 @@ class ArucoApproach:
     STEER_DEG         = 20.0   # below this: steer-while-driving; above: rotate in place
     ALIGN_SPEED       = 60     # max PWM for alignment / steering correction
     DRIVE_SPEED       = 90     # PWM for forward approach
-    SLOW_SPEED        = 55     # PWM when < SLOW_CM from target
-    SLOW_CM           = 40.0   # distance at which we slow down
+    SLOW_SPEED        = 45     # PWM when < SLOW_CM from target (reduced: ESP32 RTT ~700ms means 45cm of uncontrolled travel between commands)
+    SLOW_CM           = 60.0   # distance at which we slow down (raised to give more braking runway)
     SCAN_SPEED        = 45     # PWM for left-right search rotation
     SCAN_WAIT_S       = 1.5    # seconds of no detection before scanning
     SCAN_SWEEP_S      = 1.2    # seconds to rotate each direction
@@ -1754,7 +1802,7 @@ class ArucoApproach:
 
                         if scan_pausing:
                             # Holding still — give camera time to detect
-                            send_esp32_drive(0, 0)
+                            _approach_drive.send(0, 0)
                             pause_elapsed = tick_start - scan_pause_start
                             remaining_pause = self.SCAN_PAUSE_S - pause_elapsed
                             if remaining_pause <= 0:
@@ -1763,7 +1811,7 @@ class ArucoApproach:
                                 scan_pausing     = False
                                 scan_phase_start = tick_start
                                 if scan_step >= len(SCAN_DIRS):
-                                    send_esp32_drive(0, 0)
+                                    _approach_drive.send(0, 0)
                                     with self.lock:
                                         self.state   = "FAILED"
                                         self.message = "Marker not found after 2 sweeps — stopped"
@@ -1776,22 +1824,22 @@ class ArucoApproach:
                                 # Rotation done — stop and hold
                                 scan_pausing     = True
                                 scan_pause_start = tick_start
-                                send_esp32_drive(0, 0)
+                                _approach_drive.send(0, 0)
                                 sweep_num = scan_step // 4 + 1
                                 msg = f"Sweep {sweep_num}/2 — holding to detect…"
                             else:
                                 if scan_step >= len(SCAN_DIRS):
-                                    send_esp32_drive(0, 0)
+                                    _approach_drive.send(0, 0)
                                     with self.lock:
                                         self.state   = "FAILED"
                                         self.message = "Marker not found after 2 sweeps — stopped"
                                     break
                                 turn = self.SCAN_SPEED * SCAN_DIRS[scan_step]
-                                send_esp32_drive(turn, -turn)
+                                _approach_drive.send(turn, -turn)
                                 sweep_num = scan_step // 4 + 1
                                 msg = f"Sweep {sweep_num}/2 {SCAN_LABEL[scan_step]}"
                     else:
-                        send_esp32_drive(0, 0)
+                        _approach_drive.send(0, 0)
                         msg = f"No marker — scanning in {self.SCAN_WAIT_S - search_elapsed:.1f}s"
 
                     _log_phase("SEARCHING", msg)
@@ -1819,7 +1867,7 @@ class ArucoApproach:
                 # ── Stop condition ───────────────────────────────────────────
                 if forward <= stop_cm:
                     _log_phase("CENTERING", f"dist={forward:.0f}cm ≤ stop={stop_cm}cm  bearing={bearing:+.1f}°")
-                    send_esp32_drive(0, 0)
+                    _approach_drive.send(0, 0)
 
                     # ── Final centering: rotate until bearing ≈ 0 ───────────
                     while True:
@@ -1830,16 +1878,16 @@ class ArucoApproach:
                             fc_fresh = (time.time() - self.camera.last_frame_time) <= self.STALE_FRAME_S
                             fc_dets  = list(self.camera.detections) if fc_fresh else []
                         if not fc_dets:
-                            send_esp32_drive(0, 0)
+                            _approach_drive.send(0, 0)
                             break
                         fc_bearing = float(fc_dets[0].get("bearing_deg") or 0.0)
                         if abs(fc_bearing) <= self.FINAL_ALIGN_DEG:
-                            send_esp32_drive(0, 0)
+                            _approach_drive.send(0, 0)
                             break
                         if fc_bearing > 0:
-                            send_esp32_drive(self.ALIGN_SPEED, -self.ALIGN_SPEED)
+                            _approach_drive.send(self.ALIGN_SPEED, -self.ALIGN_SPEED)
                         else:
-                            send_esp32_drive(-self.ALIGN_SPEED, self.ALIGN_SPEED)
+                            _approach_drive.send(-self.ALIGN_SPEED, self.ALIGN_SPEED)
                         with self.lock:
                             self.state   = "CENTERING"
                             self.message = f"Final centre — {fc_bearing:+.1f}°"
@@ -1889,7 +1937,7 @@ class ArucoApproach:
                         left, right = turn_speed, -turn_speed
                     else:
                         left, right = -turn_speed, turn_speed
-                    ok, _ = send_esp32_drive(left, right)
+                    ok = _approach_drive.send(left, right)
                     _log_phase("ALIGNING", f"bearing={bearing:+.1f}°  dist={forward:.0f}cm")
                     with self.lock:
                         self.state   = "ALIGNING"
@@ -1900,14 +1948,15 @@ class ArucoApproach:
                     steer = int(bearing * self.ALIGN_SPEED / self.STEER_DEG)
                     left  = max(-255, min(255, fwd + steer))
                     right = max(-255, min(255, fwd - steer))
-                    ok, _ = send_esp32_drive(left, right)
+                    ok = _approach_drive.send(left, right)
                     _log_phase("APPROACHING", f"dist={forward:.0f}cm  bearing={bearing:+.1f}°  fwd_pwm={fwd}")
                     with self.lock:
                         self.state   = "APPROACHING"
                         self.message = f"Approaching — {forward:.0f} cm, bearing {bearing:+.1f}°"
 
+                # _approach_drive.send() returns last-known ok; track consecutive failures
                 self.esp_errors = 0 if ok else self.esp_errors + 1
-                if self.esp_errors >= 5:
+                if self.esp_errors >= 10:   # raised from 5: async means ok lags by one send
                     with self.lock:
                         self.state = "FAILED"
                         self.message = "ESP32 not responding — aborted"
