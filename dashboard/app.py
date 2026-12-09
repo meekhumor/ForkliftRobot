@@ -2111,18 +2111,21 @@ class MissionPipeline:
 
     def start(self, source_goal: dict, source_id: int,
               dest_goal: dict,   dest_id: int,
-              stop_cm: float = 11.0, early_cm: float = ARUCO_EARLY_CM,
+              stop_cm: float = 11.0,
+              src_early_cm: float = ARUCO_EARLY_CM,
+              dst_early_cm: float = ARUCO_EARLY_CM,
               drive_speed: int = 90):
         with self.lock:
             if self.running():
                 raise RuntimeError("Mission already running")
-            self._source_goal = source_goal
-            self._source_id   = int(source_id)
-            self._dest_goal   = dest_goal
-            self._dest_id     = int(dest_id)
-            self._stop_cm     = float(stop_cm)
-            self._early_cm    = float(early_cm)
-            self._drive_speed = int(drive_speed)
+            self._source_goal  = source_goal
+            self._source_id    = int(source_id)
+            self._dest_goal    = dest_goal
+            self._dest_id      = int(dest_id)
+            self._stop_cm      = float(stop_cm)
+            self._src_early_cm = float(src_early_cm)
+            self._dst_early_cm = float(dst_early_cm)
+            self._drive_speed  = int(drive_speed)
             self._stop_requested = False
             self.step      = "GO_TO_SOURCE"
             self.step_idx  = 0
@@ -2133,6 +2136,21 @@ class MissionPipeline:
             self.camera.start()
             self.thread = threading.Thread(target=self._loop, daemon=True)
             self.thread.start()
+
+    def resume(self):
+        with self.lock:
+            if self.running():
+                raise RuntimeError("Mission already running")
+            if self.state not in ("STOPPED", "FAILED"):
+                raise RuntimeError("Nothing to resume")
+            self._stop_requested = False
+            self.state   = "RUNNING"
+            self.message = "Resuming mission…"
+            resume_from  = max(0, self.step_idx if self.step_idx >= 0 else 0)
+        self.thread = threading.Thread(
+            target=self._loop, kwargs={"start_from": resume_from}, daemon=True
+        )
+        self.thread.start()
 
     def stop(self, reason: str = "Stopped by user"):
         was_running = self.running()
@@ -2160,8 +2178,10 @@ class MissionPipeline:
             except Exception:
                 pass
 
-    def _navigate(self, goal: dict, target_id: int) -> bool:
+    def _navigate(self, goal: dict, target_id: int, early_cm: float = None) -> bool:
         """Send nav goal subprocess; return True when goal reached / ArUco found."""
+        if early_cm is None:
+            early_cm = self._src_early_cm
         qz = math.sin(goal["yaw"] / 2.0)
         qw = math.cos(goal["yaw"] / 2.0)
         goal_msg = {
@@ -2204,7 +2224,7 @@ class MissionPipeline:
             matches = [d for d in dets if d.get("id") == target_id]
             if matches:
                 dist = matches[0].get("distance_cm") or 9999
-                if dist < self._early_cm:
+                if dist < early_cm:
                     self._kill_proc_group(proc)
                     send_esp32_cmd("S")
                     return True
@@ -2306,18 +2326,20 @@ class MissionPipeline:
             time.sleep(0.1)
         return self.approach.status()["state"] == "DONE"
 
-    def _loop(self):
+    def _loop(self, start_from: int = 0):
         try:
             steps = [
-                ("GO_TO_SOURCE", 0, lambda: self._navigate(self._source_goal, self._source_id)),
+                ("GO_TO_SOURCE", 0, lambda: self._navigate(self._source_goal, self._source_id, self._src_early_cm)),
                 ("PICKUP",       1, lambda: self._do_approach(self._source_id, "raise")),
                 # Reset AMCL pose to source location so Nav2 plans from the correct spot
                 ("GO_TO_DEST",   2, lambda: (self._publish_initial_pose(self._source_goal),
-                                             self._navigate(self._dest_goal, self._dest_id))[-1]),
+                                             self._navigate(self._dest_goal, self._dest_id, self._dst_early_cm))[-1]),
                 ("DROP",         3, lambda: self._do_approach(self._dest_id,   "lower")),
             ]
 
             for step_name, idx, action in steps:
+                if idx < start_from:
+                    continue
                 with self.lock:
                     if self._stop_requested:
                         return
@@ -2356,16 +2378,17 @@ def api_mission_start():
                 "y":   float(data.get("source_y",   0.0)),
                 "yaw": float(data.get("source_yaw", 0.0)),
             },
-            source_id  = int(data.get("source_id",  0)),
-            dest_goal  = {
+            source_id    = int(data.get("source_id",  0)),
+            dest_goal    = {
                 "x":   float(data.get("dest_x",   0.0)),
                 "y":   float(data.get("dest_y",   0.0)),
                 "yaw": float(data.get("dest_yaw", 0.0)),
             },
-            dest_id    = int(data.get("dest_id",    1)),
-            stop_cm     = float(data.get("stop_cm",     11.0)),
-            early_cm    = float(data.get("early_cm",    MissionPipeline.ARUCO_EARLY_CM)),
-            drive_speed = int(data.get("drive_speed",   90)),
+            dest_id      = int(data.get("dest_id",    1)),
+            stop_cm      = float(data.get("stop_cm",      11.0)),
+            src_early_cm = float(data.get("src_early_cm", MissionPipeline.ARUCO_EARLY_CM)),
+            dst_early_cm = float(data.get("dst_early_cm", MissionPipeline.ARUCO_EARLY_CM)),
+            drive_speed  = int(data.get("drive_speed",    90)),
         )
     except RuntimeError as exc:
         return jsonify(success=False, error=str(exc)), 409
@@ -2375,6 +2398,15 @@ def api_mission_start():
 @app.route("/api/mission/stop", methods=["POST"])
 def api_mission_stop():
     mission.stop("Stopped by user")
+    return jsonify(success=True, **mission.status())
+
+
+@app.route("/api/mission/resume", methods=["POST"])
+def api_mission_resume():
+    try:
+        mission.resume()
+    except RuntimeError as exc:
+        return jsonify(success=False, error=str(exc)), 409
     return jsonify(success=True, **mission.status())
 
 

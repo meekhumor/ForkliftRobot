@@ -1875,8 +1875,9 @@
     // -------------------------------------------------------------------------
     // Mission Control — Pick & Place
     // -------------------------------------------------------------------------
-    const missionStartBtn = document.getElementById("missionStartBtn");
-    const missionStopBtn  = document.getElementById("missionStopBtn");
+    const missionStartBtn  = document.getElementById("missionStartBtn");
+    const missionResumeBtn = document.getElementById("missionResumeBtn");
+    const missionStopBtn   = document.getElementById("missionStopBtn");
     const missionStateTag = document.getElementById("missionStateTag");
     const missionMsgEl    = document.getElementById("missionMsg");
 
@@ -2010,8 +2011,10 @@
             missionStateTag.style.color = colors.fg;
         }
         if (missionMsgEl) missionMsgEl.textContent = d.message || "";
-        if (missionStartBtn) missionStartBtn.disabled = running;
-        if (missionStopBtn)  missionStopBtn.disabled  = !running;
+        const canResume = !running && (state === "STOPPED" || state === "FAILED");
+        if (missionStartBtn)  missionStartBtn.disabled  = running;
+        if (missionResumeBtn) missionResumeBtn.disabled = !canResume;
+        if (missionStopBtn)   missionStopBtn.disabled   = !running;
 
         updateMissionProgress(d);
 
@@ -2030,8 +2033,9 @@
             dest_y:      parseFloat(document.getElementById("mDstY")?.value)   || 0,
             dest_yaw:    parseFloat(document.getElementById("mDstYaw")?.value) || 0,
             dest_id:     Number(document.getElementById("mDstId")?.value   ?? 1),
-            stop_cm:     parseFloat(document.getElementById("mStopCm")?.value)   || 11,
-            early_cm:    parseFloat(document.getElementById("mEarlyCm")?.value)  || 30,
+            stop_cm:      parseFloat(document.getElementById("mStopCm")?.value)      || 11,
+            src_early_cm: parseFloat(document.getElementById("mSrcEarlyCm")?.value) || 30,
+            dst_early_cm: parseFloat(document.getElementById("mDstEarlyCm")?.value) || 30,
             drive_speed: parseInt(document.getElementById("mDriveSpeed")?.value) || 90,
         };
 
@@ -2060,6 +2064,15 @@
             const resp = await fetch("/api/mission/stop", { method: "POST" });
             updateMissionUI(await resp.json());
         } catch (_) {}
+    });
+
+    missionResumeBtn?.addEventListener("click", async () => {
+        try {
+            const resp = await fetch("/api/mission/resume", { method: "POST" });
+            updateMissionUI(await resp.json());
+        } catch (e) {
+            if (missionMsgEl) missionMsgEl.textContent = `Resume error: ${e}`;
+        }
     });
 
     // Also refresh dropdowns whenever camera detections update
