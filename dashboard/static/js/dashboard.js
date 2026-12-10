@@ -831,7 +831,30 @@
             }
         });
 
+        // The saved map the user selected/cropped. A /map from ROS that doesn't
+        // match it is stale (old map_server / leftover SLAM) unless we are mapping.
+        let lastMapSyncReq = 0;
+        function sameMapGeometry(info, saved) {
+            const res = saved.resolution;
+            return info.width === saved.width && info.height === saved.height &&
+                   Math.abs(info.resolution - res) < 1e-6 &&
+                   Math.abs(info.origin.position.x - saved.origin.x) < res / 2 &&
+                   Math.abs(info.origin.position.y - saved.origin.y) < res / 2;
+        }
+
         mapTopic.subscribe(message => {
+            const saved = window._activeSavedMapInfo;
+            if (!window._slamMapping && saved && !sameMapGeometry(message.info, saved)) {
+                if (mapStatus) {
+                    mapStatus.textContent = "STALE ROS MAP IGNORED · SYNCING";
+                    mapStatus.style.color = "#f59e0b";
+                }
+                if (Date.now() - lastMapSyncReq > 30000) {
+                    lastMapSyncReq = Date.now();
+                    fetch("/api/maps/sync", { method: "POST" }).catch(() => {});
+                }
+                return;
+            }
             isLiveRosMap = true;
             latestMap = message;
             cachedOffscreenMap = buildOccupancyCache(message);
@@ -1298,6 +1321,7 @@
                 throw new Error(result.error || "Failed to load map");
             }
             activeSavedMapName = result.name;
+            window._activeSavedMapInfo = result.info;
             if (activeMapInfo) {
                 activeMapInfo.textContent = `${result.info.width}×${result.info.height} px · ${result.info.resolution}m/px · origin (${result.info.origin.x.toFixed(2)}, ${result.info.origin.y.toFixed(2)})`;
             }
@@ -1416,6 +1440,7 @@
     });
 
     document.getElementById("startMapping")?.addEventListener("click", async () => {
+        window._slamMapping = true;   // accept the live SLAM /map right away
         const res = await apiPost("/api/mapping/start");
         if (res) alert("Mapping started: LiDAR, TF, Odometry, and SLAM Toolbox active.");
     });
@@ -1607,6 +1632,7 @@
             if (nav2El) nav2El.textContent = procs.navigation ? "Active" : "Inactive";
 
             // Mode
+            window._slamMapping = !!data.mapping;
             const modeEl = document.getElementById("robotMode");
             if (modeEl) {
                 if (data.navigating) modeEl.textContent = "Autonomous Nav2";

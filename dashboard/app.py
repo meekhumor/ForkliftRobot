@@ -883,12 +883,57 @@ def api_maps_list():
     )
 
 
+_map_sync_lock = threading.Lock()
+
+
+def push_active_map_to_ros(timeout_s: int = 12) -> None:
+    """Make a running nav2 map_server serve the active saved map.
+
+    map_server publishes /map latched (transient-local). One left over from an
+    earlier session keeps serving the pre-crop map, and every new dashboard
+    page receives it and draws it over the cropped one. load_map swaps it in
+    place. If no map_server is running the call just times out, which is harmless.
+    Runs in the background; concurrent requests are skipped.
+    """
+    name = get_active_map_name()
+    if not name:
+        return
+    yaml_path = MAP_DIR / f"{name}.yaml"
+
+    def _run():
+        if not _map_sync_lock.acquire(blocking=False):
+            return
+        try:
+            req = shlex.quote(json.dumps({"map_url": str(yaml_path)}))
+            cmd = (f"source {ROS_SETUP} && timeout {int(timeout_s)} "
+                   f"ros2 service call /map_server/load_map nav2_msgs/srv/LoadMap {req}")
+            res = subprocess.run(["bash", "-lc", cmd], capture_output=True,
+                                 text=True, timeout=timeout_s + 5)
+            ok = "result=0" in res.stdout.replace(" ", "")
+            _dlog("nav_debug", f"MAP SYNC  {name}  -> map_server "
+                               f"{'loaded' if ok else 'not running / failed'}")
+        except Exception as exc:
+            _dlog("nav_debug", f"MAP SYNC  {name}  error: {exc}")
+        finally:
+            _map_sync_lock.release()
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+@app.route("/api/maps/sync", methods=["POST"])
+def api_maps_sync():
+    """Push the active saved map to a running map_server (see push_active_map_to_ros)."""
+    push_active_map_to_ros()
+    return jsonify(success=True, active_map=get_active_map_name())
+
+
 @app.route("/api/maps/select", methods=["POST"])
 def api_maps_select():
     data = request.get_json(silent=True) or {}
     name = data.get("name", "")
     try:
         active = set_active_map_name(name)
+        push_active_map_to_ros()
         return jsonify(success=True, active_map=active)
     except (ValueError, FileNotFoundError) as exc:
         return jsonify(success=False, error=str(exc)), 404
@@ -939,6 +984,7 @@ def api_maps_crop():
             height=data.get("height", 0),
             save_as=data.get("save_as"),
         )
+        push_active_map_to_ros()
         return jsonify(success=True, message=f"Map '{result['name']}' cropped and YAML updated", **result)
     except (ValueError, FileNotFoundError) as exc:
         return jsonify(success=False, error=str(exc)), 400
@@ -3112,5 +3158,8 @@ if __name__ == "__main__":
         start_process("rosbridge")
     except Exception as exc:
         print(f"Notice: rosbridge auto-start: {exc}")
+    # A map_server left over from an earlier session may still serve an old
+    # (e.g. pre-crop) map; make it serve the active one.
+    push_active_map_to_ros()
     print("Forklift Robot Complete Control Center starting on port 8000...")
     app.run(host="0.0.0.0", port=8000, debug=False, threaded=True)
