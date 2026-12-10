@@ -2290,6 +2290,7 @@ class MissionPipeline:
             self._dst_early_cm = float(dst_early_cm)
             self._drive_speed  = int(drive_speed)
             self._stop_requested = False
+            self._nav_proc       = None          # clear ref from any previous mission
             self.step      = "GO_TO_SOURCE"
             self.step_idx  = 0
             self.completed = []
@@ -2330,6 +2331,42 @@ class MissionPipeline:
             send_esp32_cmd("S")
             if self.approach.running():
                 self.approach.stop(reason)
+
+    def _reset_nav2(self):
+        """Cancel any active Nav2 goals and clear both costmaps.
+
+        Called at the start of each fresh mission so leftover goals from a
+        previous run (e.g. ones whose action-client subprocess was killed by an
+        early-trigger) don't silently continue, and so accumulated sensor
+        markings in the costmaps don't corrupt the new mission's path plan.
+        """
+        # Cancel all active goals on /navigate_to_pose.
+        # Sending goal_id = all-zeros + stamp = {0,0} is the ROS2 convention for
+        # "cancel every active goal on this action server".
+        cancel_cmd = (
+            f"source {ROS_SETUP} && source {WS_SETUP} && "
+            f"ros2 service call /navigate_to_pose/_action/cancel_goal "
+            f"action_msgs/srv/CancelGoal "
+            f"'{{goal_info: {{goal_id: {{uuid: [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}},"
+            f" stamp: {{sec: 0, nanosec: 0}}}}}}' 2>/dev/null || true"
+        )
+        # Clear accumulated obstacle markings from previous paths.
+        clear_cmd = (
+            f"source {ROS_SETUP} && source {WS_SETUP} && "
+            f"ros2 service call /global_costmap/clear_entirely_global_costmap "
+            f"nav2_msgs/srv/ClearEntireCostmap '{{}}' 2>/dev/null && "
+            f"ros2 service call /local_costmap/clear_entirely_local_costmap "
+            f"nav2_msgs/srv/ClearEntireCostmap '{{}}' 2>/dev/null || true"
+        )
+        for cmd, label in [(cancel_cmd, "cancel goals"), (clear_cmd, "clear costmaps")]:
+            try:
+                subprocess.run(["bash", "-lc", cmd],
+                               timeout=6.0,
+                               stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+            except subprocess.TimeoutExpired:
+                _dlog("nav_debug", f"Nav2 reset: {label} timed out (non-fatal)")
+        _dlog("nav_debug", "Nav2 reset: active goals cancelled + costmaps cleared")
 
     @staticmethod
     def _kill_proc_group(proc):
@@ -2507,6 +2544,15 @@ class MissionPipeline:
 
     def _loop(self, start_from: int = 0):
         try:
+            # On a fresh start (not a resume), cancel any Nav2 goals left over
+            # from previous missions and clear costmap obstacle accumulation.
+            # Also confirm the robot is physically stopped before nav begins.
+            if start_from == 0:
+                send_esp32_cmd("S")
+                send_esp32_drive(0, 0)
+                _dlog("nav_debug", "MISSION START  resetting Nav2 state before first step")
+                self._reset_nav2()
+
             steps = [
                 ("GO_TO_SOURCE", 0, lambda: self._navigate(self._source_goal, self._source_id, self._src_early_cm)),
                 ("PICKUP",       1, lambda: self._do_approach(self._source_id, "raise")),
