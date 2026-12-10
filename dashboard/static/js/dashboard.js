@@ -2439,11 +2439,11 @@
     });
 
     canvas.addEventListener('mousemove', e => {
-      if (!_drag || !_pending) return;
+      if (!_drag || !_pending || !(e.buttons & 1)) return;  // only while left button held
       const cv  = clientToCanvas(canvas, e);
       _drag.cur = { cx: cv.x, cy: cv.y };
       const dx  = cv.x - _drag.cx;
-      const dy  = -( cv.y - _drag.cy );  // flip Y
+      const dy  = -(cv.y - _drag.cy);  // flip Y (canvas Y is downward)
       if (Math.hypot(dx, dy) > 6) {
         _pending.yaw      = Math.atan2(dy, dx);
         _pending.approach = computeApproach(_pending);
@@ -2452,12 +2452,13 @@
     });
 
     canvas.addEventListener('mouseup', () => {
-      if (_drag) { _drag.cur = null; }
+      _drag = null;      // clear drag so line stops following the mouse
       drawRegCanvas();
     });
 
     canvas.addEventListener('mouseleave', () => {
-      if (_drag) { _drag.cur = null; drawRegCanvas(); }
+      _drag = null;
+      drawRegCanvas();
     });
   }
 
