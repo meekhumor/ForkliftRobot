@@ -704,6 +704,23 @@
             </div>
           </div>
 
+          <!-- manual source / destination -->
+          <div style="display:flex;gap:10px;align-items:flex-end;">
+            <label style="flex:1;font-size:11px;color:#64748b;">Source (pick)
+              <select id="voiceSrcSel" onchange="voiceMission.select()"
+                      style="display:block;width:100%;margin-top:4px;padding:7px 8px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;color:#cbd5e1;font-size:13px;">
+                <option value="">— select —</option>
+              </select>
+            </label>
+            <span style="color:#475569;padding-bottom:8px;">→</span>
+            <label style="flex:1;font-size:11px;color:#64748b;">Destination (drop)
+              <select id="voiceDstSel" onchange="voiceMission.select()"
+                      style="display:block;width:100%;margin-top:4px;padding:7px 8px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;color:#cbd5e1;font-size:13px;">
+                <option value="">— select —</option>
+              </select>
+            </label>
+          </div>
+
           <!-- parsed result -->
           <div>
             <div style="font-size:11px;color:#64748b;margin-bottom:4px;">Parsed Mission:</div>

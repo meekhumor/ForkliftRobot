@@ -2276,6 +2276,7 @@
 
   // ── Marker list UI ─────────────────────────────────────────────────────────
   function renderList() {
+    renderVoiceSelects();
     const el = document.getElementById('arucoMarkerList');
     if (!el) return;
     const ids = Object.keys(_reg).sort((a, b) => Number(a) - Number(b));
@@ -2539,6 +2540,36 @@
     if (_voiceOn) _voiceRec.stop(); else _voiceRec.start();
   }
 
+  // ── Manual source / destination dropdowns ───────────────────────────────
+  function renderVoiceSelects() {
+    const ids = Object.keys(_reg).sort((a, b) => Number(a) - Number(b));
+    for (const selId of ['voiceSrcSel', 'voiceDstSel']) {
+      const sel = document.getElementById(selId);
+      if (!sel) continue;
+      const prev = sel.value;
+      sel.innerHTML = '<option value="">— select —</option>' + ids.map(id =>
+        `<option value="${id}">#${id} · ${_reg[id].label || `Marker ${id}`}</option>`).join('');
+      if (ids.includes(prev)) sel.value = prev;
+    }
+  }
+
+  function setVoiceSelects(srcId, dstId) {
+    const s = document.getElementById('voiceSrcSel');
+    const d = document.getElementById('voiceDstSel');
+    if (s) s.value = (srcId != null && _reg[srcId] != null) ? String(srcId) : '';
+    if (d) d.value = (dstId != null && _reg[dstId] != null) ? String(dstId) : '';
+  }
+
+  function selectManual() {
+    const s = document.getElementById('voiceSrcSel');
+    const d = document.getElementById('voiceDstSel');
+    if (!s || !d || !s.value || !d.value) return;
+    const text = `from ${s.value} to ${d.value}`;
+    const el = document.getElementById('voiceTranscript');
+    if (el) { el.value = text; el.style.fontStyle = 'normal'; }
+    parseVoice(text, []);
+  }
+
   function parseTyped() {
     const el = document.getElementById('voiceTranscript');
     const text = el ? el.value.trim() : '';
@@ -2558,6 +2589,7 @@
       const d = await r.json();
       const el = document.getElementById('voiceTranscript');
       if (el && d.text && d.text !== text) el.value = d.text;   // a better alternative was chosen
+      setVoiceSelects(d.source_id, d.dest_id);
       if (d.success) {
         _parsed = d;
         if (resEl) resEl.innerHTML = `
@@ -2620,6 +2652,7 @@
     const b  = document.getElementById('voiceStartMissionBtn');
     const tg = document.getElementById('voiceStateTag');
     if (t)  { t.value = ''; t.style.fontStyle = 'italic'; }
+    setVoiceSelects(null, null);
     if (p)  p.innerHTML = 'Waiting for voice command…';
     if (b)  { b.disabled = true; b.style.opacity = '0.4'; }
     if (tg) { tg.textContent = 'IDLE'; tg.style.background = '#1e293b'; tg.style.color = '#94a3b8'; }
@@ -2648,6 +2681,7 @@
     start:  startMission,
     clear:  clearVoice,
     parse:  parseTyped,
+    select: selectManual,
   };
 
   if (document.readyState === 'loading')
