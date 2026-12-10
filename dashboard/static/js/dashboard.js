@@ -1141,10 +1141,44 @@
         } catch (_) {}
     }
 
+    // Feed on/off: the MJPEG stream shares the phone hotspot with the ESP32
+    // motor commands, so switching it off frees airtime for manual driving.
+    // (The Jetson keeps the camera running while a mission/approach needs it.)
+    let camFeedOn = localStorage.getItem("camFeedOn") !== "0";
+    const camFeedBtn = document.getElementById("camFeedBtn");
+
+    function updateCamFeedBtn() {
+        if (!camFeedBtn) return;
+        camFeedBtn.textContent = camFeedOn ? "📷 Feed: ON" : "📷 Feed: OFF";
+        camFeedBtn.style.background = camFeedOn ? "#059669" : "#7f1d1d";
+        camFeedBtn.style.color = camFeedOn ? "white" : "#fecaca";
+    }
+
+    function stopCameraStream() {
+        if (camRetryTimer) { clearTimeout(camRetryTimer); camRetryTimer = null; }
+        if (cameraFeed) cameraFeed.removeAttribute("src");   // closes the MJPEG connection
+        if (cameraPlaceholder) cameraPlaceholder.style.display = "flex";
+        if (cameraPlaceholderMsg) cameraPlaceholderMsg.textContent = "Camera feed paused, press 📷 Feed to resume";
+        if (cameraStatusTag) {
+            cameraStatusTag.textContent = "FEED OFF";
+            cameraStatusTag.style.background = "#1e293b";
+            cameraStatusTag.style.color = "#94a3b8";
+        }
+    }
+
+    function toggleCamFeed() {
+        camFeedOn = !camFeedOn;
+        localStorage.setItem("camFeedOn", camFeedOn ? "1" : "0");
+        updateCamFeedBtn();
+        if (camFeedOn) startCameraStream(currentCamSensor);
+        else stopCameraStream();
+    }
+
     function startCameraStream(sensor = currentCamSensor) {
         if (!cameraFeed) return;
         currentCamSensor = sensor;
         updateCamButtons();
+        if (!camFeedOn) { stopCameraStream(); return; }
 
         if (camRetryTimer) {
             clearTimeout(camRetryTimer);
@@ -1179,6 +1213,7 @@
         };
 
         cameraFeed.onerror = async () => {
+            if (!camFeedOn) return;
             if (cameraPlaceholder) cameraPlaceholder.style.display = "flex";
             if (cameraStatusTag) {
                 cameraStatusTag.textContent = `CAM ${currentCamSensor}: OFFLINE`;
@@ -1207,6 +1242,8 @@
         camFlipHBtn?.addEventListener("click", () => setCameraFlip("hflip"));
         camFlipNoneBtn?.addEventListener("click", () => setCameraFlip("none"));
         camReconnectBtn?.addEventListener("click", () => startCameraStream(currentCamSensor));
+        camFeedBtn?.addEventListener("click", toggleCamFeed);
+        updateCamFeedBtn();
         camArucoBtn?.addEventListener("click", toggleAruco);
         arucoCalibrateBtn?.addEventListener("click", calibrateArucoDistance);
 
@@ -1214,7 +1251,7 @@
             try {
                 const resp = await fetch("/api/camera/status");
                 const st = await resp.json();
-                if (st.streaming && cameraStatusTag) {
+                if (camFeedOn && st.streaming && cameraStatusTag) {
                     cameraStatusTag.textContent = `LIVE · CAM ${st.sensor_id} · ${st.fps} FPS`;
                     cameraStatusTag.style.background = "#064e3b";
                     cameraStatusTag.style.color = "#6ee7b7";

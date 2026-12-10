@@ -353,6 +353,8 @@ void setup() {
   hardStopAll();
 
   WiFi.mode(WIFI_AP_STA);
+  // Modem sleep (on by default) adds 100-300 ms to every HTTP request.
+  WiFi.setSleep(false);
   WiFi.setAutoReconnect(true);
   WiFi.persistent(false);
 

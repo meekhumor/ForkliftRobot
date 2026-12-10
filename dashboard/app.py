@@ -517,15 +517,72 @@ def api_status():
     )
 
 
+class _ManualCmdChannel:
+    """Single-flight, latest-wins sender for manual RC commands.
+
+    The browser repeats the held button every 180 ms. Sending each repeat on
+    its own thread stacked 3-5 concurrent requests on the single-threaded
+    ESP32 web server, so RTTs grew to ~1 s, half of them timed out and stop
+    commands queued behind stale drive commands. Here only one request is on
+    the wire at a time; anything arriving meanwhile replaces the pending one.
+    A stop that fails is retried unless a newer command has superseded it.
+    """
+    STOP_ACTIONS = {"S", "LS", "X"}
+    STOP_RETRIES = 3
+
+    def __init__(self):
+        self._lock    = threading.Lock()
+        self._pending = None          # (kind, a, b, attempt)
+        self._event   = threading.Event()
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def send_cmd(self, action: str, speed: int):
+        self._put(("cmd", action, speed, 0))
+
+    def send_drive(self, left: int, right: int):
+        self._put(("drive", left, right, 0))
+
+    def clear(self):
+        with self._lock:
+            self._pending = None
+
+    def _put(self, item):
+        with self._lock:
+            self._pending = item
+        self._event.set()
+
+    def _run(self):
+        while True:
+            self._event.wait()
+            self._event.clear()
+            with self._lock:
+                item, self._pending = self._pending, None
+            if item is None:
+                continue
+            kind, a, b, attempt = item
+            if kind == "drive":
+                ok, _ = send_esp32_drive(a, b, timeout=0.8)
+                is_stop = a == 0 and b == 0
+            else:
+                ok, _ = send_esp32_cmd(a, b, timeout=0.8)
+                is_stop = a in self.STOP_ACTIONS
+            if not ok and is_stop and attempt < self.STOP_RETRIES:
+                with self._lock:
+                    if self._pending is None:          # nothing newer queued
+                        self._pending = (kind, a, b, attempt + 1)
+                        self._event.set()
+
+_manual_cmd = _ManualCmdChannel()
+
+
 @app.route("/api/motor", methods=["GET", "POST"])
 def api_motor():
     """Relay RC buttons / speed adjustments from the Jetson web UI to the ESP32.
 
     Returns immediately to the browser (fire-and-forget) so the button press
     feels instant regardless of WiFi latency to the ESP32.  The actual send
-    runs in a background thread.  Only one send is in-flight at a time
-    (semaphore); stop/emergency actions wait up to 0.6 s for the slot so
-    they are never silently dropped.
+    goes through _manual_cmd: one request in flight, latest command wins,
+    failed stops are retried.
     """
     action = request.args.get("a")
     speed  = request.args.get("s", 70)
@@ -556,13 +613,10 @@ def api_motor():
     _left   = int(float(left))  if left  is not None else None
     _right  = int(float(right)) if right is not None else None
 
-    def _fire():
-        if _left is not None and _right is not None:
-            send_esp32_drive(_left, _right)
-        elif _action:
-            send_esp32_cmd(_action, _speed)
-
-    threading.Thread(target=_fire, daemon=True).start()
+    if _left is not None and _right is not None:
+        _manual_cmd.send_drive(_left, _right)
+    elif _action:
+        _manual_cmd.send_cmd(_action, _speed)
     return jsonify(success=True, message="dispatched")
 
 
@@ -574,8 +628,10 @@ def api_estop():
     auto_dock.stop("EMERGENCY STOP")
     mission.stop("EMERGENCY STOP")
 
-    # 1. Direct hardware stop on ESP32
-    ok, msg = send_esp32_cmd("X")
+    # 1. Direct hardware stop on ESP32 (drop any queued manual command first
+    #    so a stale drive can't be sent after the stop)
+    _manual_cmd.clear()
+    ok, msg = send_esp32_cmd("X", timeout=1.0)
 
     # 2. Publish zero cmd_vel in ROS
     stop_cmd = (
@@ -1328,6 +1384,9 @@ class CSICameraManager:
         self.frame_seq = 0
         self.last_frame_time = 0.0
         self.last_client_time = 0.0
+        # Returns True while a mission / approach / dock needs the camera, so it
+        # stays on even when the dashboard feed is switched off. Set below.
+        self.keepalive = lambda: False
         self.active_clients = 0
         self.fps = 0.0
         self.error = None
@@ -1451,7 +1510,8 @@ class CSICameraManager:
                 if not self.running:
                     break
                 # Auto-release camera if no browser has watched for > 5 seconds
-                if self.active_clients <= 0 and (time.time() - self.last_client_time) > 5.0:
+                if self.active_clients <= 0 and (time.time() - self.last_client_time) > 5.0 \
+                        and not self.keepalive():
                     self._stop_locked()
                     break
                 flip_mode = self.flip_mode
@@ -2751,6 +2811,8 @@ class MissionPipeline:
 
 
 mission = MissionPipeline(csi_camera, aruco_approach)
+csi_camera.keepalive = lambda: (mission.running() or aruco_approach.running()
+                                or auto_dock.running())
 
 
 @app.route("/api/mission/start", methods=["POST"])
