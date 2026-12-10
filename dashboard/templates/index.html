@@ -526,6 +526,11 @@
             <input id="mSrcEarlyCm" type="number" min="20" max="400" step="10" value="30"
                    style="width:72px;padding:5px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:13px;">
           </div>
+          <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
+            <input type="checkbox" class="nav-flip" data-leg="source">
+            <span class="nav-flip-switch"></span>
+            <span>Flip map heading 180° before this leg</span>
+          </label>
         </div>
 
         <!-- DESTINATION -->
@@ -553,6 +558,11 @@
             <input id="mDstEarlyCm" type="number" min="20" max="400" step="10" value="30"
                    style="width:72px;padding:5px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:13px;">
           </div>
+          <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
+            <input type="checkbox" class="nav-flip" data-leg="dest">
+            <span class="nav-flip-switch"></span>
+            <span>Flip map heading 180° before this leg</span>
+          </label>
         </div>
       </div>
 
@@ -719,6 +729,20 @@
                 <option value="">— select —</option>
               </select>
             </label>
+          </div>
+
+          <!-- navigation heading sync (shared with Mission Control) -->
+          <div style="display:flex;gap:16px;flex-wrap:wrap;">
+            <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
+            <input type="checkbox" class="nav-flip" data-leg="source">
+            <span class="nav-flip-switch"></span>
+            <span>Flip heading → Source</span>
+          </label>
+            <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
+            <input type="checkbox" class="nav-flip" data-leg="dest">
+            <span class="nav-flip-switch"></span>
+            <span>Flip heading → Dest</span>
+          </label>
           </div>
 
           <!-- parsed result -->

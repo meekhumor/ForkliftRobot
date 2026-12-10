@@ -2278,6 +2278,17 @@ class MissionPipeline:
         self.step      = ""
         self.step_idx  = -1
         self.completed = []
+        # Per-leg "map heading is 180° off" correction, toggled from the dashboard.
+        # When on, the robot's AMCL heading is flipped right before that leg's nav.
+        self.flip          = {"source": False, "dest": False}
+        self._flipped_legs = set()
+
+    def set_flip(self, leg: str, on: bool):
+        if leg not in self.flip:
+            raise ValueError(f"unknown leg {leg!r}")
+        with self.lock:
+            self.flip[leg] = bool(on)
+        _dlog("nav_debug", f"NAV FLIP TOGGLE  {leg}={'ON' if on else 'OFF'}")
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
@@ -2291,6 +2302,7 @@ class MissionPipeline:
                 "step":       self.step,
                 "step_idx":   self.step_idx,
                 "completed":  list(self.completed),
+                "flip":       dict(self.flip),
                 "approach":   self.approach.status(),
             }
 
@@ -2313,6 +2325,7 @@ class MissionPipeline:
             self._drive_speed  = int(drive_speed)
             self._stop_requested = False
             self._nav_proc       = None          # clear ref from any previous mission
+            self._flipped_legs   = set()
             self.step      = "GO_TO_SOURCE"
             self.step_idx  = 0
             self.completed = []
@@ -2554,6 +2567,50 @@ class MissionPipeline:
             self.message = f"Re-localizing at source ({x:.2f}, {y:.2f})…"
         time.sleep(2.5)   # AMCL convergence time before GO_TO_DEST navigation
 
+    def _current_amcl_pose(self, timeout_s: float = 6.0):
+        """Latest AMCL pose as {x, y, yaw}, or None. /amcl_pose is transient-local,
+        so this returns immediately even when the robot is standing still."""
+        cmd = (f"source {ROS_SETUP} && "
+               f"ros2 topic echo --once --qos-durability transient_local "
+               f"--qos-reliability reliable /amcl_pose "
+               f"geometry_msgs/msg/PoseWithCovarianceStamped")
+        try:
+            out = subprocess.run(["bash", "-lc", cmd], capture_output=True,
+                                 text=True, timeout=timeout_s).stdout
+            msg = yaml.safe_load(out.split("\n---")[0])
+            p = msg["pose"]["pose"]
+            q = p["orientation"]
+            yaw = math.atan2(2.0 * (q["w"] * q["z"] + q["x"] * q["y"]),
+                             1.0 - 2.0 * (q["y"] ** 2 + q["z"] ** 2))
+            return {"x": float(p["position"]["x"]), "y": float(p["position"]["y"]), "yaw": yaw}
+        except Exception as exc:
+            _dlog("nav_debug", f"AMCL pose read failed: {exc}")
+            return None
+
+    def _flip_heading(self, leg: str) -> None:
+        """Rotate the robot's map heading by 180° (same x, y) when the leg's
+        toggle is on — fixes 'moves forward in reality, backward on the map'."""
+        with self.lock:
+            wanted = self.flip.get(leg) and leg not in self._flipped_legs
+        if not wanted:
+            return
+        with self.lock:
+            self.message = f"Flipping map heading 180° before {leg} leg…"
+        pose = self._current_amcl_pose()
+        if pose is None:
+            with self.lock:
+                self.message = "Heading flip skipped — could not read /amcl_pose"
+            return
+        yaw = pose["yaw"] + math.pi
+        yaw = math.atan2(math.sin(yaw), math.cos(yaw))
+        self._flipped_legs.add(leg)
+        _dlog("nav_debug",
+              f"NAV FLIP  leg={leg}  ({pose['x']:.2f}, {pose['y']:.2f})  "
+              f"yaw {pose['yaw']:.2f} → {yaw:.2f}")
+        self._publish_initial_pose({"x": pose["x"], "y": pose["y"], "yaw": yaw})
+        with self.lock:
+            self.message = f"Map heading flipped 180° — navigating to {leg}…"
+
     def _publish_initial_pose(self, goal: dict):
         """Tell AMCL the robot's current location so Nav2 plans from the right spot."""
         x   = goal.get("x",   0.0)
@@ -2625,13 +2682,15 @@ class MissionPipeline:
                 self._reset_nav2()
 
             steps = [
-                ("GO_TO_SOURCE", 0, lambda: self._navigate(self._source_goal, self._source_id, self._src_early_cm)),
+                ("GO_TO_SOURCE", 0, lambda: self._flip_heading("source") or
+                                            self._navigate(self._source_goal, self._source_id, self._src_early_cm)),
                 ("PICKUP",       1, lambda: self._do_approach(self._source_id, "raise")),
                 # No AMCL reset here: AMCL + RF2O keep tracking through the pickup, and the
                 # robot is NOT at the source goal pose after early-trigger/scan/approach.
                 # Forcing /initialpose to the source goal (whose yaw can be ~180° off the
                 # real heading) flipped the map pose so forward motion showed as backward.
-                ("GO_TO_DEST",   2, lambda: self._navigate(self._dest_goal, self._dest_id, self._dst_early_cm)),
+                ("GO_TO_DEST",   2, lambda: self._flip_heading("dest") or
+                                            self._navigate(self._dest_goal, self._dest_id, self._dst_early_cm)),
                 ("DROP",         3, lambda: self._do_approach(self._dest_id,   "lower")),
             ]
 
@@ -2718,6 +2777,17 @@ def api_mission_start():
         )
     except RuntimeError as exc:
         return jsonify(success=False, error=str(exc)), 409
+    return jsonify(success=True, **mission.status())
+
+
+@app.route("/api/mission/flip", methods=["POST"])
+def api_mission_flip():
+    """Toggle the per-leg 180° map-heading flip: {"source": bool} and/or {"dest": bool}.
+    Can be changed while a mission runs; it applies when that leg starts."""
+    data = request.get_json() or {}
+    for leg in ("source", "dest"):
+        if leg in data:
+            mission.set_flip(leg, bool(data[leg]))
     return jsonify(success=True, **mission.status())
 
 

@@ -2042,6 +2042,7 @@
     };
 
     function updateMissionUI(d) {
+        if (d.flip && window.syncNavFlip) window.syncNavFlip(d.flip);
         const state   = (d.state || "IDLE").toUpperCase();
         const running = !!d.running;
         const colors  = MISSION_STATE_COLORS[state] || MISSION_STATE_COLORS.IDLE;
@@ -2689,4 +2690,40 @@
   else
     init();
 
+})();
+
+
+// =============================================================================
+// NAV HEADING FLIP TOGGLES (Mission Control + Voice Mission share one state)
+// =============================================================================
+(function () {
+  let _pendingUntil = 0;   // ignore status polls briefly after a local click
+
+  function setAll(flip) {
+    document.querySelectorAll('input.nav-flip').forEach(cb => {
+      const v = !!flip[cb.dataset.leg];
+      if (cb.checked !== v) cb.checked = v;
+    });
+  }
+
+  window.syncNavFlip = flip => { if (Date.now() > _pendingUntil) setAll(flip); };
+
+  document.addEventListener('change', async e => {
+    const cb = e.target;
+    if (!cb.classList || !cb.classList.contains('nav-flip')) return;
+    const leg = cb.dataset.leg;
+    _pendingUntil = Date.now() + 1500;
+    document.querySelectorAll(`input.nav-flip[data-leg="${leg}"]`).forEach(o => { o.checked = cb.checked; });
+    try {
+      const r = await fetch('/api/mission/flip', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ [leg]: cb.checked }),
+      });
+      const d = await r.json();
+      if (d.flip) setAll(d.flip);
+    } catch (err) {
+      console.error('nav flip:', err);
+    }
+  });
 })();
