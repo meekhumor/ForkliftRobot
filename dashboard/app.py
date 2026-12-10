@@ -73,6 +73,8 @@ class _ApproachDriveChannel:
         self._pending = None      # (left, right) latest desired, or None
         self._last_ok = True      # result of last completed send
         self._event   = threading.Event()
+        self._idle    = threading.Event()   # SET when no in-flight HTTP send
+        self._idle.set()                    # starts idle
         threading.Thread(target=self._run, daemon=True).start()
 
     def send(self, left: int, right: int) -> bool:
@@ -80,16 +82,29 @@ class _ApproachDriveChannel:
         with self._lock:
             self._pending = (int(left), int(right))
             ok = self._last_ok
+        self._idle.clear()   # pending work, no longer idle
         self._event.set()
         return ok
 
-    def flush_stop(self):
-        """Block until a (0, 0) stop command is confirmed sent."""
+    def flush_stop(self, timeout: float = 2.5) -> bool:
+        """Overwrite pending with (0,0) and block until the background thread
+        has finished its current in-flight HTTP request AND confirmed the stop.
+
+        On a 700 ms RTT phone hotspot, send_esp32_drive has a 0.5 s timeout so
+        every call times out before the ESP32 responds.  Commands still execute
+        on the ESP32 but are unacknowledged, meaning a rotation command queued
+        on the last approach tick can arrive at the ESP32 *after* all subsequent
+        Python stop calls have timed out — causing rotation during the lift.
+
+        flush_stop() guarantees no such delayed packet is still on the wire
+        when the caller proceeds to the centering / lift phase.
+        Returns True if confirmed idle, False if the timeout was hit.
+        """
         with self._lock:
             self._pending = (0, 0)
-        self._event.set()
-        # Give it up to 1.5s — the pending HTTP completes or times out
-        self._event.wait(timeout=0.0)   # just trigger; caller can sleep if needed
+        self._idle.clear()   # mark non-idle: stop must be sent
+        self._event.set()    # wake background if waiting
+        return self._idle.wait(timeout=timeout)
 
     def _run(self):
         while True:
@@ -102,6 +117,11 @@ class _ApproachDriveChannel:
                 ok, _ = send_esp32_drive(pending[0], pending[1])
                 with self._lock:
                     self._last_ok = ok
+            # Signal idle only when no new command arrived while we were sending.
+            with self._lock:
+                more = self._pending is not None
+            if not more:
+                self._idle.set()
 
 _approach_drive = _ApproachDriveChannel()
 
@@ -1867,12 +1887,13 @@ class ArucoApproach:
                 # ── Stop condition ───────────────────────────────────────────
                 if forward <= stop_cm:
                     _log_phase("CENTERING", f"dist={forward:.0f}cm ≤ stop={stop_cm}cm  bearing={bearing:+.1f}°")
-                    # Cancel any async drive command and confirm stop synchronously.
-                    # _approach_drive may have an in-flight rotation from the previous
-                    # tick; calling send(0,0) updates the queue, but we also send a
-                    # direct confirmed stop so no rotation arrives during the lift.
-                    _approach_drive.send(0, 0)      # cancel queued async command
-                    send_esp32_drive(0, 0)           # confirmed sync stop
+                    # Wait for the background thread to finish its current in-flight
+                    # HTTP send (up to 2.5s) and confirm a stop.  This is the critical
+                    # guard: without it, a rotation command from the last approach tick
+                    # can arrive at the ESP32 *after* all subsequent 0.5s-timeout sync
+                    # stops have already returned, causing the bot to rotate mid-lift.
+                    _approach_drive.flush_stop(timeout=2.5)
+                    send_esp32_drive(0, 0, timeout=2.0)   # confirmed stop, long timeout
 
                     # ── Final centering: rotate until bearing ≈ 0 ───────────
                     # Uses direct synchronous sends so no rotation command can be
@@ -1900,8 +1921,9 @@ class ArucoApproach:
                             self.message = f"Final centre — {fc_bearing:+.1f}°"
                         time.sleep(self.TICK_S)
 
-                    # Confirmed sync stop — last command was definitely a stop (0,0)
-                    send_esp32_drive(0, 0)
+                    # Final confirmed stop with a long enough timeout to actually
+                    # get an ACK back from the ESP32 (avg RTT ~700ms on hotspot).
+                    send_esp32_drive(0, 0, timeout=2.0)
                     # Let motors physically settle before lifting
                     time.sleep(0.5)
 
