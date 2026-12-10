@@ -2741,6 +2741,160 @@ def api_mission_status():
     return jsonify(success=True, **mission.status())
 
 
+# ═══════════════════════════════════════════════════════════════════════════════
+# ARUCO MARKER REGISTRY  –  persistent positions + voice mission support
+# ═══════════════════════════════════════════════════════════════════════════════
+
+ARUCO_REGISTRY_FILE = PROJECT / "aruco_registry.json"
+APPROACH_DIST_M   = 0.80    # metres in front of marker face → nav goal
+VOICE_TRIGGER_CM  = 90.0    # ArUco early-trigger for voice-commanded missions
+
+
+def _load_registry() -> dict:
+    if ARUCO_REGISTRY_FILE.exists():
+        try:
+            return json.loads(ARUCO_REGISTRY_FILE.read_text())
+        except Exception:
+            pass
+    return {}
+
+
+def _save_registry(reg: dict) -> None:
+    ARUCO_REGISTRY_FILE.write_text(json.dumps(reg, indent=2))
+
+
+def _approach_pose(marker: dict) -> dict:
+    """Nav goal 80 cm in front of the ArUco marker; robot faces the marker."""
+    yaw = float(marker["yaw"])
+    back = yaw + math.pi
+    return {
+        "x":   round(float(marker["x"]) + APPROACH_DIST_M * math.cos(yaw), 4),
+        "y":   round(float(marker["y"]) + APPROACH_DIST_M * math.sin(yaw), 4),
+        "yaw": round(math.atan2(math.sin(back), math.cos(back)),           4),
+    }
+
+
+@app.route("/api/aruco/registry", methods=["GET"])
+def api_aruco_registry_get():
+    reg = _load_registry()
+    result = {mid: dict(m, approach=_approach_pose(m)) for mid, m in reg.items()}
+    return jsonify(success=True, markers=result)
+
+
+@app.route("/api/aruco/registry", methods=["POST"])
+def api_aruco_registry_save():
+    data = request.get_json() or {}
+    mid  = str(data.get("id", "")).strip()
+    if not mid:
+        return jsonify(success=False, error="id required"), 400
+    reg = _load_registry()
+    reg[mid] = {
+        "x":     float(data["x"]),
+        "y":     float(data["y"]),
+        "yaw":   float(data["yaw"]),
+        "label": str(data.get("label", f"Marker {mid}")),
+    }
+    _save_registry(reg)
+    result = {k: dict(v, approach=_approach_pose(v)) for k, v in reg.items()}
+    return jsonify(success=True, markers=result)
+
+
+@app.route("/api/aruco/registry/<marker_id>", methods=["DELETE"])
+def api_aruco_registry_delete(marker_id):
+    reg = _load_registry()
+    reg.pop(str(marker_id), None)
+    _save_registry(reg)
+    result = {k: dict(v, approach=_approach_pose(v)) for k, v in reg.items()}
+    return jsonify(success=True, markers=result)
+
+
+# ── Voice command ID extraction ───────────────────────────────────────────────
+_SRC_RE = [
+    r'source\s+(?:id\s+)?(\d+)',
+    r'pick\s+(?:up\s+)?(?:\w+\s+){0,3}from\s+(?:id\s+)?(\d+)',
+    r'from\s+(?:id\s+|marker\s+)?(\d+)',
+    r'pick\s+(?:parcel|item|box|crate)?\s*(?:id\s+)?(\d+)',
+]
+_DST_RE = [
+    r'dest(?:ination)?\s+(?:id\s+)?(\d+)',
+    r'drop\s+(?:(?:it\s+)?at\s+)?(?:id\s+)?(\d+)',
+    r'deliver(?:\s+to)?\s+(?:id\s+)?(\d+)',
+    r'to\s+(?:id\s+|marker\s+)?(\d+)',
+    r'place\s+(?:it\s+)?(?:at\s+)?(?:id\s+)?(\d+)',
+]
+
+
+def _extract_ids(text: str):
+    t = text.lower()
+    src = next((int(re.search(p, t).group(1)) for p in _SRC_RE if re.search(p, t)), None)
+    dst = next((int(re.search(p, t).group(1)) for p in _DST_RE if re.search(p, t)), None)
+    # Fallback: first two distinct numbers in the transcript
+    if src is None or dst is None:
+        distinct = list(dict.fromkeys(int(n) for n in re.findall(r'\d+', t)))
+        if len(distinct) >= 2:
+            if src is None: src = distinct[0]
+            if dst is None: dst = distinct[1]
+    return src, dst
+
+
+@app.route("/api/voice/parse", methods=["POST"])
+def api_voice_parse():
+    data = request.get_json() or {}
+    text = str(data.get("text", ""))
+    src_id, dst_id = _extract_ids(text)
+    if src_id is None or dst_id is None:
+        return jsonify(success=False,
+                       error="Could not find source/destination IDs in command",
+                       source_id=src_id, dest_id=dst_id, text=text)
+    reg     = _load_registry()
+    missing = [str(i) for i in (src_id, dst_id) if str(i) not in reg]
+    if missing:
+        return jsonify(success=False,
+                       error=f"Marker(s) {', '.join(missing)} not in registry — "
+                             f"add them in the ArUco Registry section first",
+                       source_id=src_id, dest_id=dst_id)
+    return jsonify(
+        success     = True,
+        text        = text,
+        source_id   = src_id,
+        dest_id     = dst_id,
+        source_pose = _approach_pose(reg[str(src_id)]),
+        dest_pose   = _approach_pose(reg[str(dst_id)]),
+        trigger_cm  = VOICE_TRIGGER_CM,
+    )
+
+
+@app.route("/api/voice/mission", methods=["POST"])
+def api_voice_mission():
+    """Parse a voice transcript and immediately start the mission."""
+    data = request.get_json() or {}
+    text = str(data.get("text", ""))
+    src_id, dst_id = _extract_ids(text)
+    if src_id is None or dst_id is None:
+        return jsonify(success=False, error="Could not extract IDs from command"), 400
+    reg     = _load_registry()
+    missing = [str(i) for i in (src_id, dst_id) if str(i) not in reg]
+    if missing:
+        return jsonify(success=False,
+                       error=f"Marker(s) {', '.join(missing)} not in registry"), 400
+    src_pose = _approach_pose(reg[str(src_id)])
+    dst_pose = _approach_pose(reg[str(dst_id)])
+    try:
+        mission.start(
+            source_goal  = src_pose,
+            source_id    = src_id,
+            dest_goal    = dst_pose,
+            dest_id      = dst_id,
+            src_early_cm = VOICE_TRIGGER_CM,
+            dst_early_cm = VOICE_TRIGGER_CM,
+        )
+    except RuntimeError as exc:
+        return jsonify(success=False, error=str(exc)), 409
+    return jsonify(success=True, source_id=src_id, dest_id=dst_id,
+                   source_pose=src_pose, dest_pose=dst_pose,
+                   **mission.status())
+
+
 if __name__ == "__main__":
     try:
         start_process("rosbridge")

@@ -2131,3 +2131,483 @@
     }, 200);
 
 })();
+
+// =============================================================================
+// ARUCO REGISTRY & VOICE MISSION
+// =============================================================================
+(function () {
+
+  // ── Shared state ───────────────────────────────────────────────────────────
+  let _map      = null;   // { img, resolution, width, height, origin_x, origin_y }
+  let _reg      = {};     // { "2": { x, y, yaw, label, approach: { x, y, yaw } } }
+  let _pending  = null;   // { x, y, yaw } — marker being drawn right now
+  let _drag     = null;   // { cx, cy, cur } — canvas coords of drag start + live cursor
+  let _voiceRec = null;
+  let _voiceOn  = false;
+  let _parsed   = null;   // last successful /api/voice/parse result
+
+  // ── Map helpers ────────────────────────────────────────────────────────────
+  function mapToCanvas(canvas, mx, my) {
+    if (!_map) return { x: 0, y: 0 };
+    const sx = canvas.width  / (_map.width  * _map.resolution);
+    const sy = canvas.height / (_map.height * _map.resolution);
+    return {
+      x: (mx - _map.origin_x) * sx,
+      y: canvas.height - (my - _map.origin_y) * sy,
+    };
+  }
+
+  function canvasToMap(canvas, cx, cy) {
+    if (!_map) return { x: 0, y: 0 };
+    return {
+      x: cx  / canvas.width  * (_map.width  * _map.resolution) + _map.origin_x,
+      y: (1 - cy / canvas.height) * (_map.height * _map.resolution) + _map.origin_y,
+    };
+  }
+
+  function clientToCanvas(canvas, e) {
+    const r = canvas.getBoundingClientRect();
+    return {
+      x: (e.clientX - r.left) * canvas.width  / r.width,
+      y: (e.clientY - r.top)  * canvas.height / r.height,
+    };
+  }
+
+  function computeApproach(m) {
+    const d = 0.80;
+    return {
+      x:   m.x + d * Math.cos(m.yaw),
+      y:   m.y + d * Math.sin(m.yaw),
+      yaw: Math.atan2(Math.sin(m.yaw + Math.PI), Math.cos(m.yaw + Math.PI)),
+    };
+  }
+
+  // ── Map loading ─────────────────────────────────────────────────────────────
+  async function reloadMap() {
+    try {
+      const r = await fetch('/api/map/saved');
+      const d = await r.json();
+      if (!d.success || !d.image_data_url) return;
+      const img = new Image();
+      img.onload = () => {
+        _map = { img, resolution: d.resolution, width: d.width,
+                 height: d.height, origin_x: d.origin_x, origin_y: d.origin_y };
+        // size all three canvases to match the map aspect ratio
+        ['arucoRegCanvas', 'arucoVisCanvas', 'voicePreviewCanvas'].forEach(id => {
+          const c = document.getElementById(id);
+          if (!c) return;
+          const w = c.offsetWidth || parseInt(c.style.width) || 400;
+          c.width  = Math.round(w);
+          c.height = Math.round(w * _map.height / _map.width);
+        });
+        const nm = document.getElementById('arucoRegNoMap');
+        if (nm) nm.style.display = 'none';
+        redrawAll();
+      };
+      img.src = d.image_data_url;
+    } catch (e) { console.warn('ArUco map load:', e); }
+  }
+
+  // ── Registry CRUD ─────────────────────────────────────────────────────────
+  async function fetchRegistry() {
+    try {
+      const r = await fetch('/api/aruco/registry');
+      const d = await r.json();
+      if (d.success) { _reg = d.markers || {}; renderList(); redrawAll(); updateTag(); }
+    } catch {}
+  }
+
+  async function saveMarker() {
+    if (!_pending) return;
+    const id    = document.getElementById('regMarkerId').value.trim();
+    const label = document.getElementById('regMarkerLabel').value.trim();
+    if (!id) { alert('Enter a marker ID first'); return; }
+    const r = await fetch('/api/aruco/registry', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, x: _pending.x, y: _pending.y,
+                              yaw: _pending.yaw, label: label || `Marker ${id}` }),
+    });
+    const d = await r.json();
+    if (d.success) {
+      _reg     = d.markers;
+      _pending = null;
+      _drag    = null;
+      const btn = document.getElementById('saveMarkerBtn');
+      if (btn) { btn.disabled = true; btn.style.opacity = '0.4'; }
+      renderList(); redrawAll(); updateTag();
+    }
+  }
+
+  async function deleteMarker(id) {
+    if (!confirm(`Delete marker ${id}?`)) return;
+    const r = await fetch(`/api/aruco/registry/${id}`, { method: 'DELETE' });
+    const d = await r.json();
+    if (d.success) { _reg = d.markers; renderList(); redrawAll(); updateTag(); }
+  }
+
+  function cancel() {
+    _pending = null;
+    _drag    = null;
+    const btn = document.getElementById('saveMarkerBtn');
+    if (btn) { btn.disabled = true; btn.style.opacity = '0.4'; }
+    redrawAll();
+  }
+
+  function updateTag() {
+    const n = Object.keys(_reg).length;
+    const t = document.getElementById('arucoRegTag');
+    if (t) t.textContent = `${n} marker${n !== 1 ? 's' : ''}`;
+  }
+
+  // ── Marker list UI ─────────────────────────────────────────────────────────
+  function renderList() {
+    const el = document.getElementById('arucoMarkerList');
+    if (!el) return;
+    const ids = Object.keys(_reg).sort((a, b) => Number(a) - Number(b));
+    if (!ids.length) {
+      el.innerHTML = '<div style="padding:14px;text-align:center;color:#334155;">No markers yet</div>';
+      return;
+    }
+    el.innerHTML = ids.map(id => {
+      const m  = _reg[id];
+      const ap = m.approach || {};
+      return `
+        <div style="padding:8px 10px;border-bottom:1px solid #0f172a;display:flex;gap:8px;align-items:flex-start;">
+          <div style="width:28px;height:28px;border-radius:4px;background:#0ea5e9;display:flex;align-items:center;
+                      justify-content:center;font-weight:700;font-size:13px;flex-shrink:0;color:#fff;">
+            ${id}
+          </div>
+          <div style="flex:1;min-width:0;">
+            <div style="font-size:12px;font-weight:600;color:#e2e8f0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">
+              ${m.label || `Marker ${id}`}
+            </div>
+            <div style="font-size:10px;color:#475569;margin-top:1px;">
+              pos (${m.x.toFixed(2)}, ${m.y.toFixed(2)}) · yaw ${(m.yaw * 180 / Math.PI).toFixed(0)}°
+            </div>
+            <div style="font-size:10px;color:#38bdf8;margin-top:1px;">
+              nav→ (${(ap.x||0).toFixed(2)}, ${(ap.y||0).toFixed(2)})
+            </div>
+          </div>
+          <button onclick="arucoReg.del('${id}')"
+                  style="padding:3px 7px;background:#ef4444;border:none;border-radius:3px;color:#fff;cursor:pointer;font-size:11px;flex-shrink:0;">
+            ✕
+          </button>
+        </div>`;
+    }).join('');
+  }
+
+  // ── Drawing ────────────────────────────────────────────────────────────────
+  function redrawAll() {
+    drawRegCanvas();
+    drawVisCanvas();
+    drawVoiceCanvas(_parsed ? _parsed.source_id : null, _parsed ? _parsed.dest_id : null);
+  }
+
+  function drawBase(canvas) {
+    const ctx = canvas.getContext('2d');
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    if (_map) ctx.drawImage(_map.img, 0, 0, canvas.width, canvas.height);
+    else { ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, canvas.width, canvas.height); }
+    return ctx;
+  }
+
+  function arrowhead(ctx, fx, fy, tx, ty, size) {
+    const a = Math.atan2(ty - fy, tx - fx);
+    ctx.beginPath();
+    ctx.moveTo(tx, ty);
+    ctx.lineTo(tx - size * Math.cos(a - 0.4), ty - size * Math.sin(a - 0.4));
+    ctx.lineTo(tx - size * Math.cos(a + 0.4), ty - size * Math.sin(a + 0.4));
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  function drawMarker(ctx, canvas, id, m, highlight) {
+    if (!_map) return;
+    const pos = mapToCanvas(canvas, m.x, m.y);
+    const sz  = 11;
+    const col = highlight === 'src' ? '#22c55e' : highlight === 'dst' ? '#f59e0b' : '#38bdf8';
+    const dim = highlight === null ? '#94a3b8' : col;
+
+    // Square body
+    ctx.fillStyle   = col;
+    ctx.strokeStyle = '#fff';
+    ctx.lineWidth   = 1.5;
+    ctx.beginPath(); ctx.rect(pos.x - sz/2, pos.y - sz/2, sz, sz); ctx.fill(); ctx.stroke();
+
+    // ID label
+    ctx.fillStyle    = '#000';
+    ctx.font         = `bold ${Math.round(sz * 0.75)}px monospace`;
+    ctx.textAlign    = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(id, pos.x, pos.y);
+
+    if (m.yaw !== undefined) {
+      // Direction arrow (facing direction)
+      const alen = 26;
+      const ex = pos.x + alen * Math.cos(m.yaw);
+      const ey = pos.y - alen * Math.sin(m.yaw);  // flip Y (canvas Y down)
+      ctx.strokeStyle = dim;
+      ctx.fillStyle   = dim;
+      ctx.lineWidth   = 1.5;
+      ctx.beginPath(); ctx.moveTo(pos.x, pos.y); ctx.lineTo(ex, ey); ctx.stroke();
+      arrowhead(ctx, pos.x, pos.y, ex, ey, 5);
+
+      // Nav-goal dot
+      const ap = m.approach || computeApproach(m);
+      const apos = mapToCanvas(canvas, ap.x, ap.y);
+      const acolor = highlight === 'src' ? '#16a34a' : highlight === 'dst' ? '#d97706' : '#a78bfa';
+      ctx.fillStyle   = acolor;
+      ctx.strokeStyle = '#fff';
+      ctx.lineWidth   = 1;
+      ctx.beginPath(); ctx.arc(apos.x, apos.y, 5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+      // small approach arrow (pointing at marker)
+      const aax = apos.x + 10 * Math.cos(ap.yaw);
+      const aay = apos.y - 10 * Math.sin(ap.yaw);
+      ctx.strokeStyle = acolor;
+      ctx.fillStyle   = acolor;
+      ctx.lineWidth   = 1;
+      ctx.beginPath(); ctx.moveTo(apos.x, apos.y); ctx.lineTo(aax, aay); ctx.stroke();
+      arrowhead(ctx, apos.x, apos.y, aax, aay, 4);
+    }
+  }
+
+  function drawRegCanvas() {
+    const canvas = document.getElementById('arucoRegCanvas');
+    if (!canvas) return;
+    const ctx = drawBase(canvas);
+    for (const [id, m] of Object.entries(_reg)) drawMarker(ctx, canvas, id, m, null);
+    if (_pending) {
+      drawMarker(ctx, canvas, '?', { ..._pending, approach: computeApproach(_pending) }, null);
+      if (_drag && _drag.cur) {
+        ctx.strokeStyle = 'rgba(251,191,36,0.7)';
+        ctx.setLineDash([5, 5]);
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.moveTo(_drag.cx, _drag.cy);
+        ctx.lineTo(_drag.cur.cx, _drag.cur.cy);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      }
+    }
+  }
+
+  function drawVisCanvas() {
+    const canvas = document.getElementById('arucoVisCanvas');
+    if (!canvas) return;
+    const ctx = drawBase(canvas);
+    for (const [id, m] of Object.entries(_reg)) drawMarker(ctx, canvas, id, m, null);
+  }
+
+  function drawVoiceCanvas(srcId, dstId) {
+    const canvas = document.getElementById('voicePreviewCanvas');
+    if (!canvas) return;
+    const ctx = drawBase(canvas);
+    for (const [id, m] of Object.entries(_reg)) {
+      const hl = id === String(srcId) ? 'src' : id === String(dstId) ? 'dst' : null;
+      drawMarker(ctx, canvas, id, m, hl);
+    }
+  }
+
+  // ── Registry canvas mouse events ──────────────────────────────────────────
+  function setupRegCanvas() {
+    const canvas = document.getElementById('arucoRegCanvas');
+    if (!canvas) return;
+
+    canvas.addEventListener('mousedown', e => {
+      const cv = clientToCanvas(canvas, e);
+      const mp = canvasToMap(canvas, cv.x, cv.y);
+      _pending = { x: mp.x, y: mp.y, yaw: 0, approach: computeApproach({ x: mp.x, y: mp.y, yaw: 0 }) };
+      _drag    = { cx: cv.x, cy: cv.y, cur: null };
+      const btn = document.getElementById('saveMarkerBtn');
+      if (btn) { btn.disabled = false; btn.style.opacity = '1'; }
+      drawRegCanvas();
+    });
+
+    canvas.addEventListener('mousemove', e => {
+      if (!_drag || !_pending) return;
+      const cv  = clientToCanvas(canvas, e);
+      _drag.cur = { cx: cv.x, cy: cv.y };
+      const dx  = cv.x - _drag.cx;
+      const dy  = -( cv.y - _drag.cy );  // flip Y
+      if (Math.hypot(dx, dy) > 6) {
+        _pending.yaw      = Math.atan2(dy, dx);
+        _pending.approach = computeApproach(_pending);
+      }
+      drawRegCanvas();
+    });
+
+    canvas.addEventListener('mouseup', () => {
+      if (_drag) { _drag.cur = null; }
+      drawRegCanvas();
+    });
+
+    canvas.addEventListener('mouseleave', () => {
+      if (_drag) { _drag.cur = null; drawRegCanvas(); }
+    });
+  }
+
+  // ── Voice recognition ─────────────────────────────────────────────────────
+  function setupVoice() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const statusEl  = document.getElementById('voiceStatusText');
+    const subEl     = document.getElementById('voiceStatusSub');
+    if (!SpeechRec) {
+      if (statusEl) statusEl.textContent = 'Not available in this browser';
+      if (subEl)    subEl.textContent    = 'Use Chrome for voice commands';
+      const btn = document.getElementById('voiceMicBtn');
+      if (btn) { btn.disabled = true; btn.style.opacity = '0.35'; }
+      return;
+    }
+    _voiceRec = new SpeechRec();
+    _voiceRec.lang           = 'en-US';
+    _voiceRec.interimResults = true;
+    _voiceRec.maxAlternatives = 1;
+
+    _voiceRec.onstart = () => {
+      _voiceOn = true;
+      const btn = document.getElementById('voiceMicBtn');
+      if (btn) { btn.textContent = '⏹'; btn.style.background = '#ef4444'; btn.style.borderColor = '#f87171'; }
+      if (statusEl) { statusEl.textContent = '🎙 Listening…'; statusEl.style.color = '#38bdf8'; }
+      const t = document.getElementById('voiceStateTag');
+      if (t) { t.textContent = 'LISTENING'; t.style.background = '#0369a1'; t.style.color = '#7dd3fc'; }
+    };
+
+    _voiceRec.onresult = e => {
+      let final = '', interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const t = e.results[i][0].transcript;
+        if (e.results[i].isFinal) final += t; else interim += t;
+      }
+      const display = final || interim;
+      const el = document.getElementById('voiceTranscript');
+      if (el) { el.textContent = display; el.style.fontStyle = final ? 'normal' : 'italic'; }
+      if (final) parseVoice(final);
+    };
+
+    _voiceRec.onerror = e => {
+      if (statusEl) { statusEl.textContent = `Error: ${e.error}`; statusEl.style.color = '#f87171'; }
+    };
+
+    _voiceRec.onend = () => {
+      _voiceOn = false;
+      const btn = document.getElementById('voiceMicBtn');
+      if (btn) { btn.textContent = '🎤'; btn.style.background = '#0ea5e9'; btn.style.borderColor = '#38bdf8'; }
+      if (statusEl) { statusEl.textContent = 'Press to speak'; statusEl.style.color = '#94a3b8'; }
+      const t = document.getElementById('voiceStateTag');
+      if (t) { t.textContent = 'IDLE'; t.style.background = '#1e293b'; t.style.color = '#94a3b8'; }
+    };
+  }
+
+  function toggleVoice() {
+    if (!_voiceRec) return;
+    if (_voiceOn) _voiceRec.stop(); else _voiceRec.start();
+  }
+
+  async function parseVoice(text) {
+    const resEl  = document.getElementById('voiceParsedResult');
+    const startB = document.getElementById('voiceStartMissionBtn');
+    if (resEl) resEl.innerHTML = '<span style="color:#475569;">Parsing…</span>';
+    try {
+      const r = await fetch('/api/voice/parse', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      const d = await r.json();
+      if (d.success) {
+        _parsed = d;
+        if (resEl) resEl.innerHTML = `
+          <div style="margin-bottom:5px;line-height:1.6;">
+            <span style="color:#22c55e;font-weight:700;">↑ Source</span>
+            <span style="color:#e2e8f0;font-weight:700;margin:0 6px;">ArUco #${d.source_id}</span>
+            <span style="color:#475569;">→ nav (${d.source_pose.x.toFixed(2)}, ${d.source_pose.y.toFixed(2)})
+              yaw ${(d.source_pose.yaw * 180 / Math.PI).toFixed(0)}°</span>
+          </div>
+          <div style="margin-bottom:5px;line-height:1.6;">
+            <span style="color:#f59e0b;font-weight:700;">↓ Dest</span>
+            <span style="color:#e2e8f0;font-weight:700;margin:0 6px;">ArUco #${d.dest_id}</span>
+            <span style="color:#475569;">→ nav (${d.dest_pose.x.toFixed(2)}, ${d.dest_pose.y.toFixed(2)})
+              yaw ${(d.dest_pose.yaw * 180 / Math.PI).toFixed(0)}°</span>
+          </div>
+          <div style="font-size:11px;color:#334155;">Trigger: ${d.trigger_cm} cm &nbsp;·&nbsp; Approach: 80 cm</div>`;
+        if (startB) { startB.disabled = false; startB.style.opacity = '1'; }
+        const t = document.getElementById('voiceStateTag');
+        if (t) { t.textContent = 'READY'; t.style.background = '#14532d'; t.style.color = '#86efac'; }
+        drawVoiceCanvas(d.source_id, d.dest_id);
+      } else {
+        _parsed = null;
+        if (resEl) resEl.innerHTML = `<span style="color:#ef4444;">❌ ${d.error}</span>`;
+        if (startB) { startB.disabled = true; startB.style.opacity = '0.4'; }
+        drawVoiceCanvas(null, null);
+      }
+    } catch (e) {
+      if (resEl) resEl.innerHTML = `<span style="color:#ef4444;">❌ ${e.message}</span>`;
+    }
+  }
+
+  async function startMission() {
+    if (!_parsed) return;
+    const resEl  = document.getElementById('voiceParsedResult');
+    const startB = document.getElementById('voiceStartMissionBtn');
+    const trans  = document.getElementById('voiceTranscript');
+    const text   = trans ? trans.textContent : '';
+    try {
+      const r = await fetch('/api/voice/mission', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      });
+      const d = await r.json();
+      if (d.success) {
+        if (resEl) resEl.innerHTML += '<div style="margin-top:7px;color:#22c55e;font-weight:700;">✅ Mission started!</div>';
+        if (startB) { startB.disabled = true; startB.style.opacity = '0.4'; }
+        _parsed = null;
+        const t = document.getElementById('voiceStateTag');
+        if (t) { t.textContent = 'RUNNING'; t.style.background = '#1e3a5f'; t.style.color = '#7dd3fc'; }
+      } else {
+        if (resEl) resEl.innerHTML += `<div style="margin-top:7px;color:#ef4444;">❌ ${d.error}</div>`;
+      }
+    } catch (e) { console.error('voice mission:', e); }
+  }
+
+  function clearVoice() {
+    _parsed = null;
+    const t  = document.getElementById('voiceTranscript');
+    const p  = document.getElementById('voiceParsedResult');
+    const b  = document.getElementById('voiceStartMissionBtn');
+    const tg = document.getElementById('voiceStateTag');
+    if (t)  { t.textContent = '—'; t.style.fontStyle = 'italic'; }
+    if (p)  p.innerHTML = 'Waiting for voice command…';
+    if (b)  { b.disabled = true; b.style.opacity = '0.4'; }
+    if (tg) { tg.textContent = 'IDLE'; tg.style.background = '#1e293b'; tg.style.color = '#94a3b8'; }
+    drawVoiceCanvas(null, null);
+  }
+
+  // ── Init ──────────────────────────────────────────────────────────────────
+  function init() {
+    setupRegCanvas();
+    setupVoice();
+    reloadMap();
+    fetchRegistry();
+  }
+
+  // Expose to window (for inline onclick handlers in HTML)
+  window.arucoReg = {
+    save:      saveMarker,
+    del:       deleteMarker,
+    cancel:    cancel,
+    reloadMap: reloadMap,
+  };
+  window.voiceMission = {
+    toggle: toggleVoice,
+    start:  startMission,
+    clear:  clearVoice,
+  };
+
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', init);
+  else
+    init();
+
+})();
