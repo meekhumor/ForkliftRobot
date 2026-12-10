@@ -2505,6 +2505,55 @@ class MissionPipeline:
         send_esp32_drive(0, 0)
         return False
 
+    def _relocalize_at_source(self):
+        """Re-localize AMCL after the pickup approach maneuvers.
+
+        The approach loop (search rotations, centering rotations, 11 cm drive-up
+        to the shelf) makes RF2O/AMCL drift.  When GO_TO_DEST then starts, Nav2
+        plans from that drifted position instead of the actual source location.
+
+        Fix: publish /initialpose at the source XY with very high yaw covariance
+        (σ ≈ π rad, i.e. effectively "any heading") so AMCL spreads its particles
+        at the correct map position but lets the LIDAR scan determine the heading.
+        This avoids the previous 180° flip problem: source_goal.yaw points *into*
+        the approach corridor, but after approach the robot is facing the shelf
+        (≈ 180° opposite), so locking the yaw was always wrong.
+        """
+        x   = self._source_goal["x"]
+        y   = self._source_goal["y"]
+        yaw = self._source_goal["yaw"]   # rough hint only; high cov lets AMCL ignore it
+        qz  = math.sin(yaw / 2.0)
+        qw  = math.cos(yaw / 2.0)
+        msg = {
+            "header": {"frame_id": "map"},
+            "pose": {
+                "pose": {
+                    "position": {"x": x, "y": y, "z": 0.0},
+                    "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw},
+                },
+                "covariance": [
+                    0.25, 0.0, 0.0, 0.0, 0.0, 0.0,   # XY position covariance (σ≈0.5m)
+                    0.0,  0.25, 0.0, 0.0, 0.0, 0.0,
+                    0.0,  0.0,  0.0, 0.0, 0.0, 0.0,
+                    0.0,  0.0,  0.0, 0.0, 0.0, 0.0,
+                    0.0,  0.0,  0.0, 0.0, 0.0, 0.0,
+                    0.0,  0.0,  0.0, 0.0, 0.0, 9.87,  # yaw covariance ≈ π² → all headings
+                ],
+            },
+        }
+        yaml_arg = shlex.quote(json.dumps(msg))
+        cmd = (f"source {ROS_SETUP} && "
+               f"ros2 topic pub --once /initialpose "
+               f"geometry_msgs/msg/PoseWithCovarianceStamped {yaml_arg}")
+        subprocess.Popen(["bash", "-lc", cmd], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        _dlog("nav_debug",
+              f"POST-PICKUP RELOCALIZE  xy=({x:.2f}, {y:.2f})  "
+              f"yaw_cov=π² (AMCL finds heading from LIDAR)  settling 2.5s")
+        with self.lock:
+            self.message = f"Re-localizing at source ({x:.2f}, {y:.2f})…"
+        time.sleep(2.5)   # AMCL convergence time before GO_TO_DEST navigation
+
     def _publish_initial_pose(self, goal: dict):
         """Tell AMCL the robot's current location so Nav2 plans from the right spot."""
         x   = goal.get("x",   0.0)
@@ -2605,6 +2654,30 @@ class MissionPipeline:
                 _dlog("nav_debug", f"MISSION STEP DONE  {step_name}  took {time.time()-step_t:.1f}s")
                 with self.lock:
                     self.completed.append(step_name)
+
+                # After PICKUP: approach maneuvers drift AMCL.  Re-localize at
+                # the source position before GO_TO_DEST so Nav2 plans from the
+                # correct map location, not from wherever AMCL drifted to.
+                # Also clear costmaps — the approach path leaves sensor markings
+                # near the shelf that would make GO_TO_DEST plan around phantoms.
+                if step_name == "PICKUP":
+                    with self.lock:
+                        if self._stop_requested:
+                            return
+                    self._relocalize_at_source()
+                    for srv in ["/global_costmap/clear_entirely_global_costmap",
+                                "/local_costmap/clear_entirely_local_costmap"]:
+                        try:
+                            cmd = (f"source {ROS_SETUP} && source {WS_SETUP} && "
+                                   f"ros2 service call {srv} "
+                                   f"nav2_msgs/srv/ClearEntireCostmap '{{}}' "
+                                   f"2>/dev/null || true")
+                            subprocess.run(["bash", "-lc", cmd], timeout=4.0,
+                                           stdout=subprocess.DEVNULL,
+                                           stderr=subprocess.DEVNULL)
+                        except subprocess.TimeoutExpired:
+                            _dlog("nav_debug", f"POST-PICKUP costmap clear timed out: {srv}")
+                    _dlog("nav_debug", "POST-PICKUP costmaps cleared → GO_TO_DEST ready")
 
             with self.lock:
                 self.step     = "DONE"
