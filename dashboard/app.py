@@ -1867,9 +1867,16 @@ class ArucoApproach:
                 # ── Stop condition ───────────────────────────────────────────
                 if forward <= stop_cm:
                     _log_phase("CENTERING", f"dist={forward:.0f}cm ≤ stop={stop_cm}cm  bearing={bearing:+.1f}°")
-                    _approach_drive.send(0, 0)
+                    # Cancel any async drive command and confirm stop synchronously.
+                    # _approach_drive may have an in-flight rotation from the previous
+                    # tick; calling send(0,0) updates the queue, but we also send a
+                    # direct confirmed stop so no rotation arrives during the lift.
+                    _approach_drive.send(0, 0)      # cancel queued async command
+                    send_esp32_drive(0, 0)           # confirmed sync stop
 
                     # ── Final centering: rotate until bearing ≈ 0 ───────────
+                    # Uses direct synchronous sends so no rotation command can be
+                    # in-flight when the lift phase starts.
                     while True:
                         with self.lock:
                             if self._stop_requested:
@@ -1878,22 +1885,24 @@ class ArucoApproach:
                             fc_fresh = (time.time() - self.camera.last_frame_time) <= self.STALE_FRAME_S
                             fc_dets  = list(self.camera.detections) if fc_fresh else []
                         if not fc_dets:
-                            _approach_drive.send(0, 0)
+                            send_esp32_drive(0, 0)
                             break
                         fc_bearing = float(fc_dets[0].get("bearing_deg") or 0.0)
                         if abs(fc_bearing) <= self.FINAL_ALIGN_DEG:
-                            _approach_drive.send(0, 0)
+                            send_esp32_drive(0, 0)
                             break
                         if fc_bearing > 0:
-                            _approach_drive.send(self.ALIGN_SPEED, -self.ALIGN_SPEED)
+                            send_esp32_drive(self.ALIGN_SPEED, -self.ALIGN_SPEED)
                         else:
-                            _approach_drive.send(-self.ALIGN_SPEED, self.ALIGN_SPEED)
+                            send_esp32_drive(-self.ALIGN_SPEED, self.ALIGN_SPEED)
                         with self.lock:
                             self.state   = "CENTERING"
                             self.message = f"Final centre — {fc_bearing:+.1f}°"
                         time.sleep(self.TICK_S)
 
-                    # Let motors physically stop before lifting
+                    # Confirmed sync stop — last command was definitely a stop (0,0)
+                    send_esp32_drive(0, 0)
+                    # Let motors physically settle before lifting
                     time.sleep(0.5)
 
                     # ── Raise or lower fork for LIFT_DURATION_S seconds ─────
@@ -1965,7 +1974,9 @@ class ArucoApproach:
                 time.sleep(max(0.0, self.TICK_S - (time.time() - tick_start)))
 
         finally:
-            send_esp32_drive(0, 0)
+            # Cancel any pending async command, then send confirmed sync stop.
+            _approach_drive.send(0, 0)   # update pending so next background send is a stop
+            send_esp32_drive(0, 0)       # confirmed stop right now
             send_esp32_cmd("S")
 
     def status(self):
