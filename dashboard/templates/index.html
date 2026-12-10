@@ -682,14 +682,25 @@
               <div id="voiceStatusText" style="font-size:13px;color:#94a3b8;font-weight:600;">Press to speak</div>
               <div id="voiceStatusSub" style="font-size:11px;color:#475569;margin-top:2px;">Uses Chrome Web Speech API</div>
             </div>
+            <select id="voiceLang" title="Speech accent"
+                    style="margin-left:auto;padding:5px 6px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;color:#cbd5e1;font-size:12px;">
+              <option value="en-IN">English (India)</option>
+              <option value="en-US">English (US)</option>
+              <option value="en-GB">English (UK)</option>
+            </select>
           </div>
 
           <!-- transcript -->
           <div>
-            <div style="font-size:11px;color:#64748b;margin-bottom:4px;">Heard:</div>
-            <div id="voiceTranscript"
-                 style="min-height:38px;padding:8px 10px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;font-size:13px;color:#cbd5e1;font-style:italic;word-break:break-word;">
-              —
+            <div style="font-size:11px;color:#64748b;margin-bottom:4px;">Heard (edit and press Enter to re-parse):</div>
+            <div style="display:flex;gap:6px;">
+              <input id="voiceTranscript" type="text" placeholder="e.g. pick from 3 and drop at 5"
+                     onkeydown="if (event.key === 'Enter') voiceMission.parse()"
+                     style="flex:1;min-width:0;padding:8px 10px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;font-size:13px;color:#cbd5e1;font-style:italic;">
+              <button onclick="voiceMission.parse()"
+                      style="padding:0 12px;background:#1e293b;border:none;border-radius:6px;color:#94a3b8;font-size:12px;cursor:pointer;">
+                Parse
+              </button>
             </div>
           </div>
 

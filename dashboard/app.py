@@ -2809,55 +2809,133 @@ def api_aruco_registry_delete(marker_id):
 
 
 # ── Voice command ID extraction ───────────────────────────────────────────────
+# Chrome's speech engine usually writes small numbers as words ("from one to
+# two") and often mishears them as homophones ("to"/"two", "for"/"four"), so the
+# transcript is normalised to digits before the ID patterns are applied.
+_UNITS = {
+    "zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
+    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
+    "thirteen": 13, "fourteen": 14, "fifteen": 15, "sixteen": 16,
+    "seventeen": 17, "eighteen": 18, "nineteen": 19,
+}
+_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60,
+         "seventy": 70, "eighty": 80, "ninety": 90}
+# Mishearings, only trusted right after a slot keyword ("from too" → "from 2").
+_HOMOPHONES = {"won": 1, "to": 2, "too": 2, "tu": 2, "for": 4, "fore": 4,
+               "free": 3, "tree": 3, "sex": 6, "ate": 8, "oh": 0, "nein": 9,
+               "tin": 10, "then": 10}
+_SLOT_KW = {"from", "to", "at", "source", "destination", "dest", "id",
+            "marker", "number", "no", "station", "rack", "location", "point",
+            "pick", "drop", "deliver", "place", "put", "on", "into", "in"}
+# Filler words between a keyword and the number ("from marker 3", "to ID 5").
+_FILLER = r'(?:(?:the|a|an|id|i\s?d|idea|marker|markers|aruco|arco|number|no|station|rack|location|position|point|parcel|item|box|crate|pallet|it|up)\s+)*'
 _SRC_RE = [
-    r'source\s+(?:id\s+)?(\d+)',
-    r'pick\s+(?:up\s+)?(?:\w+\s+){0,3}from\s+(?:id\s+)?(\d+)',
-    r'from\s+(?:id\s+|marker\s+)?(\d+)',
-    r'pick\s+(?:parcel|item|box|crate)?\s*(?:id\s+)?(\d+)',
+    rf'\bsource\s+{_FILLER}(\d+)',
+    rf'\bfrom\s+{_FILLER}(\d+)',
+    rf'\b(?:pick|take|grab|get|collect|lift|fetch|move|bring|carry)\s+{_FILLER}(\d+)',
 ]
 _DST_RE = [
-    r'dest(?:ination)?\s+(?:id\s+)?(\d+)',
-    r'drop\s+(?:(?:it\s+)?at\s+)?(?:id\s+)?(\d+)',
-    r'deliver(?:\s+to)?\s+(?:id\s+)?(\d+)',
-    r'to\s+(?:id\s+|marker\s+)?(\d+)',
-    r'place\s+(?:it\s+)?(?:at\s+)?(?:id\s+)?(\d+)',
+    rf'\bdest(?:ination)?\s+{_FILLER}(\d+)',
+    rf'\b(?:drop|deliver|place|put|leave|unload)\s+(?:(?:it|off|that)\s+)*(?:(?:at|to|on|in|into|onto)\s+)?{_FILLER}(\d+)',
+    rf'\b(?:to|towards|into|onto)\s+{_FILLER}(\d+)',
 ]
+
+
+_FILLER_WORDS = {"the", "a", "an", "id", "idea", "marker", "markers", "aruco",
+                 "arco", "number", "no", "station", "rack", "location",
+                 "position", "point", "parcel", "item", "box", "crate", "pallet"}
+
+
+def _number_follows(toks, j) -> bool:
+    """True if a number (possibly after filler words) comes next: then the
+    current homophone is a real preposition ("drop to marker 8")."""
+    while j < len(toks) and toks[j] in _FILLER_WORDS:
+        j += 1
+    return j < len(toks) and (toks[j].isdigit() or toks[j] in _UNITS or toks[j] in _TENS)
+
+
+def _normalise_voice(text: str) -> str:
+    t = text.lower().replace("#", " number ").replace("-", " ")
+    t = re.sub(r"[^\w\s]", " ", t)
+    toks = t.split()
+    out = []
+    i = 0
+    while i < len(toks):
+        w = toks[i]
+        prev = out[-1] if out else ""
+        if w in _TENS:
+            val = _TENS[w]
+            if i + 1 < len(toks) and _UNITS.get(toks[i + 1], 10) < 10:
+                val += _UNITS[toks[i + 1]]
+                i += 1
+            out.append(str(val))
+        elif w in _UNITS:
+            out.append(str(_UNITS[w]))
+        elif w in _HOMOPHONES and prev in _SLOT_KW and not _number_follows(toks, i + 1):
+            out.append(str(_HOMOPHONES[w]))
+        else:
+            out.append(w)
+        i += 1
+    return " ".join(out)
 
 
 def _extract_ids(text: str):
-    t = text.lower()
-    src = next((int(re.search(p, t).group(1)) for p in _SRC_RE if re.search(p, t)), None)
-    dst = next((int(re.search(p, t).group(1)) for p in _DST_RE if re.search(p, t)), None)
-    # Fallback: first two distinct numbers in the transcript
-    if src is None or dst is None:
-        distinct = list(dict.fromkeys(int(n) for n in re.findall(r'\d+', t)))
-        if len(distinct) >= 2:
-            if src is None: src = distinct[0]
-            if dst is None: dst = distinct[1]
-    return src, dst
+    t = _normalise_voice(text)
+    src = next((int(m.group(1)) for p in _SRC_RE if (m := re.search(p, t))), None)
+    dst = next((int(m.group(1)) for p in _DST_RE if (m := re.search(p, t))), None)
+    nums = list(dict.fromkeys(int(n) for n in re.findall(r'\b\d+\b', t)))
+    # Fallback: fill a missing slot with the other numbers in order of speech
+    if src is None:
+        src = next((n for n in nums if n != dst), None)
+    if dst is None:
+        dst = next((n for n in nums if n != src), None)
+    return src, dst, t
+
+
+def _resolve_voice(texts):
+    """Try every recognition alternative; prefer one whose IDs are both registered."""
+    reg = _load_registry()
+    first = None
+    for text in texts:
+        if not text or not text.strip():
+            continue
+        src, dst, norm = _extract_ids(text)
+        cand = dict(text=text, normalised=norm, source_id=src, dest_id=dst)
+        if src is not None and dst is not None and src != dst \
+                and str(src) in reg and str(dst) in reg:
+            return cand, reg
+        has_both = src is not None and dst is not None
+        if first is None or (has_both and (first["source_id"] is None or first["dest_id"] is None)):
+            first = cand
+    return first, reg
 
 
 @app.route("/api/voice/parse", methods=["POST"])
 def api_voice_parse():
-    data = request.get_json() or {}
-    text = str(data.get("text", ""))
-    src_id, dst_id = _extract_ids(text)
+    data  = request.get_json() or {}
+    texts = [str(data.get("text", ""))] + [str(a) for a in (data.get("alternatives") or [])]
+    cand, reg = _resolve_voice(texts)
+    if cand is None:
+        return jsonify(success=False, error="Empty command")
+    src_id, dst_id = cand["source_id"], cand["dest_id"]
     if src_id is None or dst_id is None:
         return jsonify(success=False,
-                       error="Could not find source/destination IDs in command",
-                       source_id=src_id, dest_id=dst_id, text=text)
-    reg     = _load_registry()
+                       error=f"Could not find source/destination IDs in “{cand['normalised']}” — "
+                             f"try e.g. “pick from 3 and drop at 5”",
+                       **cand)
+    if src_id == dst_id:
+        return jsonify(success=False,
+                       error=f"Source and destination are both {src_id}", **cand)
     missing = [str(i) for i in (src_id, dst_id) if str(i) not in reg]
     if missing:
+        known = ", ".join(sorted(reg, key=lambda k: int(k) if k.isdigit() else 1e9)) or "none"
         return jsonify(success=False,
-                       error=f"Marker(s) {', '.join(missing)} not in registry — "
-                             f"add them in the ArUco Registry section first",
-                       source_id=src_id, dest_id=dst_id)
+                       error=f"Marker(s) {', '.join(missing)} not in registry "
+                             f"(registered: {known}) — add them in the ArUco Registry section first",
+                       **cand)
     return jsonify(
         success     = True,
-        text        = text,
-        source_id   = src_id,
-        dest_id     = dst_id,
+        **cand,
         source_pose = _approach_pose(reg[str(src_id)]),
         dest_pose   = _approach_pose(reg[str(dst_id)]),
         trigger_cm  = VOICE_TRIGGER_CM,
@@ -2866,12 +2944,14 @@ def api_voice_parse():
 
 @app.route("/api/voice/mission", methods=["POST"])
 def api_voice_mission():
-    """Parse a voice transcript and immediately start the mission."""
+    """Start a mission from already-parsed IDs (or parse a transcript if none given)."""
     data = request.get_json() or {}
-    text = str(data.get("text", ""))
-    src_id, dst_id = _extract_ids(text)
+    src_id, dst_id = data.get("source_id"), data.get("dest_id")
+    if src_id is None or dst_id is None:
+        src_id, dst_id, _ = _extract_ids(str(data.get("text", "")))
     if src_id is None or dst_id is None:
         return jsonify(success=False, error="Could not extract IDs from command"), 400
+    src_id, dst_id = int(src_id), int(dst_id)
     reg     = _load_registry()
     missing = [str(i) for i in (src_id, dst_id) if str(i) not in reg]
     if missing:

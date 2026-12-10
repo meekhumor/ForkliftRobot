@@ -2475,9 +2475,18 @@
       return;
     }
     _voiceRec = new SpeechRec();
-    _voiceRec.lang           = 'en-US';
+    const langSel = document.getElementById('voiceLang');
+    const savedLang = localStorage.getItem('voiceLang') || 'en-IN';
+    if (langSel) {
+      langSel.value = savedLang;
+      langSel.onchange = () => {
+        localStorage.setItem('voiceLang', langSel.value);
+        _voiceRec.lang = langSel.value;
+      };
+    }
+    _voiceRec.lang           = savedLang;
     _voiceRec.interimResults = true;
-    _voiceRec.maxAlternatives = 1;
+    _voiceRec.maxAlternatives = 5;   // backend picks the alternative whose IDs are registered
 
     _voiceRec.onstart = () => {
       _voiceOn = true;
@@ -2490,18 +2499,29 @@
 
     _voiceRec.onresult = e => {
       let final = '', interim = '';
+      const alts = [];
       for (let i = e.resultIndex; i < e.results.length; i++) {
         const t = e.results[i][0].transcript;
-        if (e.results[i].isFinal) final += t; else interim += t;
+        if (e.results[i].isFinal) {
+          final += t;
+          for (let k = 1; k < e.results[i].length; k++) alts.push(e.results[i][k].transcript);
+        } else interim += t;
       }
       const display = final || interim;
       const el = document.getElementById('voiceTranscript');
-      if (el) { el.textContent = display; el.style.fontStyle = final ? 'normal' : 'italic'; }
-      if (final) parseVoice(final);
+      if (el) { el.value = display; el.style.fontStyle = final ? 'normal' : 'italic'; }
+      if (final) parseVoice(final.trim(), alts.map(a => a.trim()));
     };
 
     _voiceRec.onerror = e => {
+      const hints = {
+        'not-allowed':   'Mic blocked: page must be https/localhost or whitelisted in chrome://flags',
+        'no-speech':     'No speech heard, try again closer to the mic',
+        'network':       'Speech service unreachable: this browser needs internet access',
+        'audio-capture': 'No microphone found',
+      };
       if (statusEl) { statusEl.textContent = `Error: ${e.error}`; statusEl.style.color = '#f87171'; }
+      if (subEl && hints[e.error]) subEl.textContent = hints[e.error];
     };
 
     _voiceRec.onend = () => {
@@ -2519,7 +2539,13 @@
     if (_voiceOn) _voiceRec.stop(); else _voiceRec.start();
   }
 
-  async function parseVoice(text) {
+  function parseTyped() {
+    const el = document.getElementById('voiceTranscript');
+    const text = el ? el.value.trim() : '';
+    if (text) parseVoice(text, []);
+  }
+
+  async function parseVoice(text, alternatives = []) {
     const resEl  = document.getElementById('voiceParsedResult');
     const startB = document.getElementById('voiceStartMissionBtn');
     if (resEl) resEl.innerHTML = '<span style="color:#475569;">Parsing…</span>';
@@ -2527,9 +2553,11 @@
       const r = await fetch('/api/voice/parse', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ text, alternatives }),
       });
       const d = await r.json();
+      const el = document.getElementById('voiceTranscript');
+      if (el && d.text && d.text !== text) el.value = d.text;   // a better alternative was chosen
       if (d.success) {
         _parsed = d;
         if (resEl) resEl.innerHTML = `
@@ -2545,6 +2573,7 @@
             <span style="color:#475569;">→ nav (${d.dest_pose.x.toFixed(2)}, ${d.dest_pose.y.toFixed(2)})
               yaw ${(d.dest_pose.yaw * 180 / Math.PI).toFixed(0)}°</span>
           </div>
+          <div style="font-size:11px;color:#475569;margin-bottom:3px;">Understood: “${d.normalised}”</div>
           <div style="font-size:11px;color:#334155;">Trigger: ${d.trigger_cm} cm &nbsp;·&nbsp; Approach: 80 cm</div>`;
         if (startB) { startB.disabled = false; startB.style.opacity = '1'; }
         const t = document.getElementById('voiceStateTag');
@@ -2565,13 +2594,11 @@
     if (!_parsed) return;
     const resEl  = document.getElementById('voiceParsedResult');
     const startB = document.getElementById('voiceStartMissionBtn');
-    const trans  = document.getElementById('voiceTranscript');
-    const text   = trans ? trans.textContent : '';
     try {
       const r = await fetch('/api/voice/mission', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text }),
+        body: JSON.stringify({ source_id: _parsed.source_id, dest_id: _parsed.dest_id }),
       });
       const d = await r.json();
       if (d.success) {
@@ -2592,7 +2619,7 @@
     const p  = document.getElementById('voiceParsedResult');
     const b  = document.getElementById('voiceStartMissionBtn');
     const tg = document.getElementById('voiceStateTag');
-    if (t)  { t.textContent = '—'; t.style.fontStyle = 'italic'; }
+    if (t)  { t.value = ''; t.style.fontStyle = 'italic'; }
     if (p)  p.innerHTML = 'Waiting for voice command…';
     if (b)  { b.disabled = true; b.style.opacity = '0.4'; }
     if (tg) { tg.textContent = 'IDLE'; tg.style.background = '#1e293b'; tg.style.color = '#94a3b8'; }
@@ -2620,6 +2647,7 @@
     toggle: toggleVoice,
     start:  startMission,
     clear:  clearVoice,
+    parse:  parseTyped,
   };
 
   if (document.readyState === 'loading')
