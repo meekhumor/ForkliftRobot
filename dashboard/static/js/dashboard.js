@@ -852,6 +852,9 @@
                 offCtx.drawImage(img, 0, 0);
 
                 cachedOffscreenMap = offscreen;
+                // Share map data with ArUco Registry section
+                window._navMapState = { offscreen, info: mapData.info };
+                if (typeof window._onNavMapLoaded === 'function') window._onNavMapLoaded();
                 latestMap = {
                     info: {
                         width: mapData.info.width,
@@ -2183,29 +2186,40 @@
   }
 
   // ── Map loading ─────────────────────────────────────────────────────────────
-  async function reloadMap() {
-    try {
-      const r = await fetch('/api/map/saved');
-      const d = await r.json();
-      if (!d.success || !d.image_data_url) return;
-      const img = new Image();
-      img.onload = () => {
-        _map = { img, resolution: d.resolution, width: d.width,
-                 height: d.height, origin_x: d.origin_x, origin_y: d.origin_y };
-        // size all three canvases to match the map aspect ratio
-        ['arucoRegCanvas', 'arucoVisCanvas', 'voicePreviewCanvas'].forEach(id => {
-          const c = document.getElementById(id);
-          if (!c) return;
-          const w = c.offsetWidth || parseInt(c.style.width) || 400;
-          c.width  = Math.round(w);
-          c.height = Math.round(w * _map.height / _map.width);
-        });
-        const nm = document.getElementById('arucoRegNoMap');
-        if (nm) nm.style.display = 'none';
-        redrawAll();
-      };
-      img.src = d.image_data_url;
-    } catch (e) { console.warn('ArUco map load:', e); }
+  // Uses the offscreen canvas already rendered by the Navigation section.
+  // window._navMapState is set there whenever the user loads a saved map.
+  function reloadMap() {
+    const state = window._navMapState;
+    if (!state || !state.offscreen) return;   // no map loaded in nav section yet
+    _map = {
+      img:        state.offscreen,
+      resolution: state.info.resolution,
+      width:      state.info.width,
+      height:     state.info.height,
+      origin_x:   state.info.origin.x,
+      origin_y:   state.info.origin.y,
+    };
+    sizeCanvases();
+    const nm = document.getElementById('arucoRegNoMap');
+    if (nm) nm.style.display = 'none';
+    redrawAll();
+  }
+
+  function sizeCanvases() {
+    if (!_map) return;
+    const aspect = _map.height / _map.width;
+    [
+      { id: 'arucoRegCanvas',     fallback: 500 },
+      { id: 'arucoVisCanvas',     fallback: 300 },
+      { id: 'voicePreviewCanvas', fallback: 320 },
+    ].forEach(({ id, fallback }) => {
+      const c = document.getElementById(id);
+      if (!c) return;
+      const w = (c.parentElement ? c.parentElement.clientWidth : 0) ||
+                c.offsetWidth || fallback;
+      c.width  = Math.max(Math.round(w), 80);
+      c.height = Math.round(c.width * aspect);
+    });
   }
 
   // ── Registry CRUD ─────────────────────────────────────────────────────────
@@ -2588,7 +2602,9 @@
   function init() {
     setupRegCanvas();
     setupVoice();
+    // Try to use whatever map is already loaded; also hook for future loads.
     reloadMap();
+    window._onNavMapLoaded = reloadMap;
     fetchRegistry();
   }
 
@@ -2597,7 +2613,7 @@
     save:      saveMarker,
     del:       deleteMarker,
     cancel:    cancel,
-    reloadMap: reloadMap,
+    reloadMap: reloadMap,   // "↺ Map" button — re-reads _navMapState
   };
   window.voiceMission = {
     toggle: toggleVoice,
