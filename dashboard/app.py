@@ -3022,7 +3022,6 @@ def api_mission_status():
 
 ARUCO_REGISTRY_FILE = PROJECT / "aruco_registry.json"
 APPROACH_DIST_M   = 0.80    # metres in front of marker face → nav goal
-VOICE_TRIGGER_CM  = 90.0    # ArUco early-trigger for voice-commanded missions
 
 
 def _load_registry() -> dict:
@@ -3213,7 +3212,6 @@ def api_voice_parse():
         **cand,
         source_pose = _approach_pose(reg[str(src_id)]),
         dest_pose   = _approach_pose(reg[str(dst_id)]),
-        trigger_cm  = VOICE_TRIGGER_CM,
     )
 
 
@@ -3232,13 +3230,19 @@ def api_voice_mission():
     if missing:
         return jsonify(success=False,
                        error=f"Marker(s) {', '.join(missing)} not in registry"), 400
+    # Same parameters and defaults as Mission Control (/api/mission/start).
     try:
-        stop_cm     = float(data.get("stop_cm", 11.0))
-        drive_speed = int(data.get("drive_speed", 90))
+        stop_cm      = float(data.get("stop_cm", 11.0))
+        src_early_cm = float(data.get("src_early_cm", MissionPipeline.ARUCO_EARLY_CM))
+        dst_early_cm = float(data.get("dst_early_cm", MissionPipeline.ARUCO_EARLY_CM))
+        drive_speed  = int(data.get("drive_speed", 90))
     except (TypeError, ValueError):
-        return jsonify(success=False, error="stop_cm / drive_speed must be numbers"), 400
-    stop_cm     = max(5.0, min(100.0, stop_cm))      # same limits as the UI inputs
-    drive_speed = max(40, min(150, drive_speed))
+        return jsonify(success=False,
+                       error="stop_cm / src_early_cm / dst_early_cm / drive_speed must be numbers"), 400
+    stop_cm      = max(5.0, min(100.0, stop_cm))      # same limits as the UI inputs
+    src_early_cm = max(20.0, min(400.0, src_early_cm))
+    dst_early_cm = max(20.0, min(400.0, dst_early_cm))
+    drive_speed  = max(40, min(150, drive_speed))
     src_pose = _approach_pose(reg[str(src_id)])
     dst_pose = _approach_pose(reg[str(dst_id)])
     try:
@@ -3248,8 +3252,8 @@ def api_voice_mission():
             dest_goal    = dst_pose,
             dest_id      = dst_id,
             stop_cm      = stop_cm,
-            src_early_cm = VOICE_TRIGGER_CM,
-            dst_early_cm = VOICE_TRIGGER_CM,
+            src_early_cm = src_early_cm,
+            dst_early_cm = dst_early_cm,
             drive_speed  = drive_speed,
         )
     except RuntimeError as exc:
@@ -3257,6 +3261,7 @@ def api_voice_mission():
     return jsonify(success=True, source_id=src_id, dest_id=dst_id,
                    source_pose=src_pose, dest_pose=dst_pose,
                    stop_cm=stop_cm, drive_speed=drive_speed,
+                   src_early_cm=src_early_cm, dst_early_cm=dst_early_cm,
                    **mission.status())
 
 

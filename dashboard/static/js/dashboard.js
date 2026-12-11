@@ -2698,7 +2698,7 @@
               yaw ${(d.dest_pose.yaw * 180 / Math.PI).toFixed(0)}°</span>
           </div>
           <div style="font-size:11px;color:#475569;margin-bottom:3px;">Understood: “${d.normalised}”</div>
-          <div style="font-size:11px;color:#334155;">Trigger: ${d.trigger_cm} cm &nbsp;·&nbsp; Approach: 80 cm</div>`;
+          <div style="font-size:11px;color:#334155;">Nav goal: 80 cm in front of each marker &nbsp;·&nbsp; trigger / stop / speed from the fields above</div>`;
         if (startB) { startB.disabled = false; startB.style.opacity = '1'; }
         const t = document.getElementById('voiceStateTag');
         if (t) { t.textContent = 'READY'; t.style.background = '#14532d'; t.style.color = '#86efac'; }
@@ -2725,7 +2725,9 @@
         body: JSON.stringify({
           source_id:   _parsed.source_id,
           dest_id:     _parsed.dest_id,
-          stop_cm:     parseFloat(document.getElementById('voiceStopCm')?.value) || 11,
+          stop_cm:      parseFloat(document.getElementById('voiceStopCm')?.value) || 11,
+          src_early_cm: parseFloat(document.getElementById('voiceSrcEarlyCm')?.value) || 30,
+          dst_early_cm: parseFloat(document.getElementById('voiceDstEarlyCm')?.value) || 30,
           drive_speed: parseInt(document.getElementById('voiceDriveSpeed')?.value) || 90,
         }),
       });
@@ -2773,12 +2775,65 @@
     cancel:    cancel,
     reloadMap: reloadMap,   // "↺ Map" button — re-reads _navMapState
   };
+  // ── Live mission status (same /api/mission/* endpoints as Mission Control) ──
+  const VOICE_STATE_COLORS = {
+    IDLE:    ['#1e293b', '#94a3b8'], RUNNING: ['#1e3a5f', '#7dd3fc'],
+    DONE:    ['#064e3b', '#6ee7b7'], STOPPED: ['#1e293b', '#94a3b8'],
+    FAILED:  ['#7f1d1d', '#fecaca'],
+  };
+  let _missionWasActive = false;
+
+  function setBtn(id, enabled) {
+    const b = document.getElementById(id);
+    if (b) { b.disabled = !enabled; b.style.opacity = enabled ? '1' : '0.4'; }
+  }
+
+  function updateVoiceMissionUI(d) {
+    if (!d) return;
+    const state   = (d.state || 'IDLE').toUpperCase();
+    const running = !!d.running;
+    if (running) _missionWasActive = true;
+    setBtn('voiceAbortBtn',  running);
+    setBtn('voiceResumeBtn', !running && (state === 'STOPPED' || state === 'FAILED'));
+    const msg = document.getElementById('voiceMissionMsg');
+    if (msg) msg.textContent = (running || state !== 'IDLE')
+      ? `${d.step ? d.step.replace(/_/g, ' ') + ' — ' : ''}${d.message || ''}` : '';
+    // Only drive the tag while a mission exists, so READY from a fresh parse is not overwritten.
+    const t = document.getElementById('voiceStateTag');
+    if (t && (_missionWasActive || running) && !(_parsed && !running)) {
+      const [bg, fg] = VOICE_STATE_COLORS[state] || VOICE_STATE_COLORS.IDLE;
+      t.textContent = state; t.style.background = bg; t.style.color = fg;
+    }
+  }
+
+  async function missionCall(path) {
+    try {
+      const r = await fetch(path, { method: 'POST' });
+      const d = await r.json();
+      if (!d.success && d.error) {
+        const msg = document.getElementById('voiceMissionMsg');
+        if (msg) msg.textContent = `❌ ${d.error}`;
+      }
+      updateVoiceMissionUI(d);
+    } catch (e) { console.error('voice mission:', e); }
+  }
+
+  setInterval(async () => {
+    if (!document.getElementById('voiceMissionPanel')) return;
+    try {
+      const r = await fetch('/api/mission/status');
+      updateVoiceMissionUI(await r.json());
+    } catch {}
+  }, 1500);
+
   window.voiceMission = {
     toggle: toggleVoice,
     start:  startMission,
     clear:  clearVoice,
     parse:  parseTyped,
     select: selectManual,
+    abort:  () => missionCall('/api/mission/stop'),
+    resume: () => missionCall('/api/mission/resume'),
   };
 
   if (document.readyState === 'loading')
