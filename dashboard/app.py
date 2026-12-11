@@ -374,21 +374,33 @@ def nuclear_cleanup():
 
 
 def send_esp32_cmd(action, speed=70, timeout=0.5):
-    """Send manual movement / lift action to the ESP32."""
+    """Send manual movement / lift action to the ESP32.
+
+    Retries once after 200 ms on failure — covers brief hotspot jitter and the
+    ~1 s reconnect window after the ESP32 rejoins the mobile hotspot.
+    """
     url = f"http://{esp32_config['ip']}:{esp32_config['port']}/cmd?a={urllib.parse.quote(str(action))}&s={int(speed)}"
-    t0 = time.time()
-    try:
-        req = urllib.request.Request(url, headers={"User-Agent": "JetsonDashboard/1.0"})
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+    for attempt in range(2):
+        t0 = time.time()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "JetsonDashboard/1.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                rtt = int((time.time() - t0) * 1000)
+                esp32_config["online"] = True
+                esp32_config["fail_streak"] = 0
+                _dlog("esp32_net", f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  OK")
+                return True, resp.read().decode("utf-8", errors="ignore")
+        except Exception as e:
             rtt = int((time.time() - t0) * 1000)
-            esp32_config["online"] = True
-            esp32_config["fail_streak"] = 0
-            _dlog("esp32_net", f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  OK")
-            return True, resp.read().decode("utf-8", errors="ignore")
-    except Exception as e:
-        rtt = int((time.time() - t0) * 1000)
-        _dlog("esp32_net", f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  FAIL  {e}")
-        return False, str(e)
+            if attempt == 0:
+                _dlog("esp32_net",
+                      f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  RETRY  {e}")
+                time.sleep(0.20)
+            else:
+                _dlog("esp32_net",
+                      f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  FAIL  {e}")
+                return False, str(e)
+    return False, "unreachable"
 
 
 def send_esp32_drive(left, right, timeout=0.5):
@@ -2958,6 +2970,36 @@ class MissionPipeline:
 mission = MissionPipeline(csi_camera, aruco_approach)
 csi_camera.keepalive = lambda: (mission.running() or aruco_approach.running()
                                 or auto_dock.running())
+
+
+def _esp_keepalive_loop():
+    """Ping the ESP32 every 3 s while idle.
+
+    Mobile hotspots drop WiFi clients that go quiet for ~10-30 s (power
+    saving).  Sending a /status request every 3 s keeps the association alive
+    without interfering with any active pipeline.
+    """
+    while True:
+        time.sleep(3)
+        if mission.running() or aruco_approach.running() or auto_dock.running():
+            continue   # pipelines are already sending traffic
+        url = f"http://{esp32_config['ip']}:{esp32_config['port']}/status"
+        try:
+            req = urllib.request.Request(
+                url, headers={"User-Agent": "JetsonDashboard/1.0"})
+            with urllib.request.urlopen(req, timeout=1.0) as resp:
+                esp32_config["online"] = True
+                esp32_config["fail_streak"] = 0
+                esp32_config["last_check"] = time.time()
+        except Exception:
+            esp32_config["fail_streak"] += 1
+            if esp32_config["fail_streak"] >= 3:
+                esp32_config["online"] = False
+            esp32_config["last_check"] = time.time()
+
+
+threading.Thread(target=_esp_keepalive_loop, daemon=True,
+                 name="esp-keepalive").start()
 
 
 @app.route("/api/mission/start", methods=["POST"])
