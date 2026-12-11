@@ -1503,9 +1503,9 @@
     });
 
     document.getElementById("resetSystemBtn")?.addEventListener("click", async () => {
-        if (!confirm("Stop all ROS nodes, kill duplicate processes, and clear DDS shared memory?")) return;
+        if (!confirm("Stop all ROS nodes, kill duplicate processes, clear DDS shared memory, and delete the AMCL saved pose?\n\nYou will need to set the initial pose again after restarting.")) return;
         const res = await apiPost("/api/cleanup");
-        if (res) alert("System reset complete: all stale nodes killed and Fast DDS SHM cleared.");
+        if (res) alert("System reset complete.\n\nRemember to set the initial pose (drag arrow on the map toward the fork direction) before starting navigation.");
     });
 
     // Initial pose (2D Pose Estimate) dispatch

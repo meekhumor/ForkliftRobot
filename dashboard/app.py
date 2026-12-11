@@ -299,6 +299,19 @@ def nuclear_cleanup():
     except Exception:
         pass
 
+    # Delete AMCL's saved pose file so the next restart doesn't load a stale
+    # pose from a previous run (which causes "opposite/disturbed" behaviour
+    # because save_pose_rate=0.5 saves the pose mid-navigation).
+    for amcl_pose_file in [
+        Path.home() / ".ros" / "amcl_pose.yaml",
+        Path("/root/.ros/amcl_pose.yaml"),
+    ]:
+        try:
+            if amcl_pose_file.exists():
+                amcl_pose_file.unlink()
+        except Exception:
+            pass
+
     time.sleep(0.8)
 
 
