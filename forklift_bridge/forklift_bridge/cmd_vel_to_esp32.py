@@ -56,6 +56,9 @@ class CmdVelToESP32(Node):
         self.session.mount("http://", adapter)
         self.http_pending = False
         self.last_config_check = 0.0
+        # Flip flags: read from dashboard calibration; default True matches physical robot wiring
+        self.nav_vx_flip = True
+        self.nav_wz_flip = True
 
         self.cmd_sub = self.create_subscription(
             Twist,
@@ -75,7 +78,7 @@ class CmdVelToESP32(Node):
         self.timer = self.create_timer(timer_period, self.control_loop)
 
     def sync_esp32_ip(self):
-        """Check if user updated ESP32 IP in dashboard web UI."""
+        """Check if user updated ESP32 IP or calibration flags in dashboard web UI."""
         try:
             r = requests.get("http://127.0.0.1:8000/api/config", timeout=0.25)
             if r.status_code == 200:
@@ -86,6 +89,14 @@ class CmdVelToESP32(Node):
                     self.drive_endpoint = f"http://{self.esp32_ip}:{self.esp32_port}/drive"
                     self.cmd_endpoint = f"http://{self.esp32_ip}:{self.esp32_port}/cmd"
                     self.get_logger().info(f"Updated ESP32 IP from dashboard -> {self.drive_endpoint}")
+        except Exception:
+            pass
+        try:
+            rc = requests.get("http://127.0.0.1:8000/api/calibration", timeout=0.25)
+            if rc.status_code == 200:
+                cal = rc.json()
+                self.nav_vx_flip = bool(cal.get("nav_vx_flip", True))
+                self.nav_wz_flip = bool(cal.get("nav_wz_flip", True))
         except Exception:
             pass
 
@@ -141,11 +152,11 @@ class CmdVelToESP32(Node):
             vx = 0.0
             wz = 0.0
         else:
-            # Negate both vx and wz: the robot's physical forward (fork) is 180°
-            # opposite to its URDF base_link +X direction, so both linear and
-            # angular must be flipped so Nav2 "forward/left" = physical fork-forward/left.
-            vx = -self.target_vx
-            wz = -self.target_wz
+            # Apply flip flags from calibration settings (configurable via dashboard).
+            # Both default True: the robot's physical forward (fork) is 180° opposite
+            # to its URDF base_link +X direction, so both axes need negation.
+            vx = -self.target_vx if self.nav_vx_flip else self.target_vx
+            wz = -self.target_wz if self.nav_wz_flip else self.target_wz
 
         # Differential kinematics
         v_left = vx - (wz * self.wheel_sep / 2.0)

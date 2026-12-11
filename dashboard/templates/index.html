@@ -870,6 +870,271 @@
       </div>
     </section>
 
+    <!-- PANEL: CALIBRATION & ALIGNMENT DEBUG -->
+    <section class="panel" id="calPanel" style="grid-column: 1 / -1;">
+      <style>
+        .cal-tab-btn {
+          padding: 7px 16px; font-size: 12px; font-weight: 600; cursor: pointer;
+          background: transparent; border: none; border-bottom: 2px solid transparent;
+          color: #64748b; transition: color 0.15s, border-color 0.15s; white-space: nowrap;
+        }
+        .cal-tab-btn:hover  { color: #94a3b8; }
+        .cal-tab-btn.active { color: #38bdf8; border-bottom-color: #38bdf8; }
+        .cal-pane           { animation: fadeIn 0.15s ease; }
+        @keyframes fadeIn   { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+        .cal-dpad-btn {
+          width: 72px; height: 52px; border-radius: 8px; cursor: pointer; font-size: 15px;
+          background: #1e293b; border: 1px solid #334155; color: #e2e8f0;
+          display: flex; flex-direction: column; align-items: center; justify-content: center;
+          transition: background 0.1s, border-color 0.1s;
+        }
+        .cal-dpad-btn:hover  { background: #2d3f55; border-color: #3b82f6; }
+        .cal-dpad-btn:active { background: #3b82f6; border-color: #60a5fa; }
+        #calStop { background: #450a0a; border-color: #7f1d1d; }
+        #calStop:hover { background: #7f1d1d; border-color: #ef4444; }
+        .cal-result-tile {
+          background: #0f172a; border: 1px solid #1e293b; border-radius: 8px;
+          padding: 10px 12px; display: flex; justify-content: space-between; align-items: center;
+          transition: border-color 0.2s;
+        }
+        .cal-result-label { font-size: 12px; color: #64748b; }
+        .cal-result-state { font-size: 13px; font-weight: 700; color: #334155; }
+      </style>
+
+      <div class="panel-heading">
+        <div>
+          <h2>Calibration &amp; Alignment Debug</h2>
+          <p>Test physical movement · verify AMCL heading sync · confirm Nav2 alignment · save config</p>
+        </div>
+        <span class="tag" id="calSummaryBadge" style="background:#1e293b;color:#94a3b8;">NOT TESTED</span>
+      </div>
+
+      <!-- TABS -->
+      <div style="display:flex;gap:0;border-bottom:1px solid #334155;margin-bottom:18px;">
+        <button class="cal-tab-btn active" data-pane="movement">🕹 Physical Movement</button>
+        <button class="cal-tab-btn"        data-pane="pose">🧭 Pose &amp; Heading</button>
+        <button class="cal-tab-btn"        data-pane="nav">🗺 Nav2 Alignment</button>
+        <button class="cal-tab-btn"        data-pane="settings">⚙ Settings &amp; Save</button>
+      </div>
+
+      <!-- ── PANE: PHYSICAL MOVEMENT ──────────────────────────────────────── -->
+      <div class="cal-pane" id="calPane-movement">
+        <div style="display:grid;grid-template-columns:auto 1fr;gap:28px;align-items:start;">
+
+          <!-- D-pad + params -->
+          <div>
+            <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;margin-bottom:14px;">
+              <label style="font-size:12px;color:var(--muted);">Duration:
+                <input id="calDur" type="number" value="1.0" min="0.1" max="5" step="0.5"
+                       style="width:50px;padding:4px 6px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:12px;margin-left:4px;"> s
+              </label>
+              <label style="font-size:12px;color:var(--muted);">Speed:
+                <input id="calSpd" type="number" value="60" min="20" max="150"
+                       style="width:50px;padding:4px 6px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:12px;margin-left:4px;"> PWM
+              </label>
+            </div>
+            <!-- D-pad grid -->
+            <div style="display:grid;grid-template-areas:'.  up  .' 'lt ctr rt' '.  dn  .';grid-template-columns:repeat(3,72px);grid-template-rows:repeat(3,52px);gap:5px;">
+              <button id="calFwd"   class="cal-dpad-btn" style="grid-area:up; ">&#x2191;<br><span style="font-size:9px;color:#94a3b8;">FORWARD</span></button>
+              <button id="calLeft"  class="cal-dpad-btn" style="grid-area:lt; ">&#x2190;<br><span style="font-size:9px;color:#94a3b8;">LEFT</span></button>
+              <button id="calStop"  class="cal-dpad-btn" style="grid-area:ctr;">&#x25A0;<br><span style="font-size:9px;color:#94a3b8;">STOP</span></button>
+              <button id="calRight" class="cal-dpad-btn" style="grid-area:rt; ">&#x2192;<br><span style="font-size:9px;color:#94a3b8;">RIGHT</span></button>
+              <button id="calBack"  class="cal-dpad-btn" style="grid-area:dn; ">&#x2193;<br><span style="font-size:9px;color:#94a3b8;">BACK</span></button>
+            </div>
+            <p style="font-size:11px;color:#475569;margin-top:10px;max-width:220px;line-height:1.5;">
+              Forward = fork should lead.<br>
+              Left / Right = robot spins in-place.
+            </p>
+          </div>
+
+          <!-- Result tiles + confirm row -->
+          <div>
+            <div id="calMoveStatus" style="font-size:13px;font-weight:600;min-height:20px;color:#94a3b8;margin-bottom:14px;">
+              Press a direction, observe robot, then confirm result.
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;">
+              <div class="cal-result-tile" id="calTile-forward">
+                <div class="cal-result-label">Forward</div>
+                <div class="cal-result-state" id="calState-forward">?</div>
+              </div>
+              <div class="cal-result-tile" id="calTile-backward">
+                <div class="cal-result-label">Backward</div>
+                <div class="cal-result-state" id="calState-backward">?</div>
+              </div>
+              <div class="cal-result-tile" id="calTile-left">
+                <div class="cal-result-label">Turn Left</div>
+                <div class="cal-result-state" id="calState-left">?</div>
+              </div>
+              <div class="cal-result-tile" id="calTile-right">
+                <div class="cal-result-label">Turn Right</div>
+                <div class="cal-result-state" id="calState-right">?</div>
+              </div>
+            </div>
+            <div id="calConfirmRow" style="display:none;padding:12px;background:#0f172a;border-radius:8px;border:1px solid #334155;">
+              <div id="calConfirmPrompt" style="font-size:12px;color:#fde68a;margin-bottom:8px;">Did the robot move in the expected direction?</div>
+              <div style="display:flex;gap:8px;">
+                <button id="calConfirmOk"   class="button" style="background:#065f46;border-color:#10b981;color:#6ee7b7;padding:5px 16px;font-size:12px;">&#x2713; Yes, correct</button>
+                <button id="calConfirmFail" class="button" style="background:#7f1d1d;border-color:#ef4444;color:#fecaca;padding:5px 16px;font-size:12px;">&#x2717; Wrong direction</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── PANE: POSE & HEADING ──────────────────────────────────────────── -->
+      <div class="cal-pane" id="calPane-pose" style="display:none;">
+        <div style="display:grid;grid-template-columns:1fr auto;gap:28px;align-items:start;">
+
+          <div>
+            <div style="display:flex;gap:12px;align-items:center;margin-bottom:14px;">
+              <button id="calPoseRefresh" class="button" style="padding:5px 14px;font-size:12px;">&#x21BB; Read AMCL Pose</button>
+              <label style="font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer;">
+                <input type="checkbox" id="calPoseAutoRefresh"> Auto (2s)
+              </label>
+            </div>
+            <table style="border-collapse:collapse;font-size:13px;width:100%;max-width:400px;">
+              <tr>
+                <td style="padding:5px 12px 5px 0;color:var(--muted);width:110px;">Position X</td>
+                <td style="padding:5px 0;font-weight:600;" id="calPoseX">&#x2014;</td>
+              </tr>
+              <tr>
+                <td style="padding:5px 12px 5px 0;color:var(--muted);">Position Y</td>
+                <td style="padding:5px 0;font-weight:600;" id="calPoseY">&#x2014;</td>
+              </tr>
+              <tr>
+                <td style="padding:5px 12px 5px 0;color:var(--muted);">Yaw (rad)</td>
+                <td style="padding:5px 0;" id="calPoseYaw">&#x2014;</td>
+              </tr>
+              <tr>
+                <td style="padding:5px 12px 5px 0;color:var(--muted);">Yaw (degrees)</td>
+                <td style="padding:5px 0;font-size:17px;font-weight:700;color:#38bdf8;" id="calPoseYawDeg">&#x2014;</td>
+              </tr>
+              <tr>
+                <td style="padding:5px 12px 5px 0;color:var(--muted);">Compass dir</td>
+                <td style="padding:5px 0;font-size:17px;font-weight:700;color:#f59e0b;" id="calPoseCompass">&#x2014;</td>
+              </tr>
+            </table>
+
+            <div style="margin-top:16px;padding:12px;background:#0f172a;border-radius:8px;border:1px solid #1e293b;">
+              <div style="font-size:12px;font-weight:700;color:#fde68a;margin-bottom:8px;">Heading Sync Check</div>
+              <ol style="font-size:12px;color:#94a3b8;line-height:1.7;margin:0 0 0 16px;padding:0;">
+                <li>Point the robot's fork toward a known direction (e.g. North).</li>
+                <li>On the map, set initial pose with arrow pointing that same direction.</li>
+                <li>Click Refresh — compass should show <strong style="color:#e2e8f0;">N</strong>.</li>
+                <li>If compass shows opposite → heading is 180° off → use Flip Heading or re-set pose.</li>
+              </ol>
+              <div id="calHeadingSyncStatus" style="margin-top:8px;font-size:12px;font-weight:600;"></div>
+            </div>
+          </div>
+
+          <!-- Compass canvas -->
+          <div style="text-align:center;">
+            <canvas id="calCompass" width="170" height="170"
+                    style="border-radius:50%;background:#0f172a;border:2px solid #334155;display:block;"></canvas>
+            <div style="font-size:11px;color:#64748b;margin-top:8px;line-height:1.5;">
+              AMCL heading<br>arrow = robot front (fork)
+            </div>
+            <div style="font-size:18px;font-weight:700;color:#38bdf8;margin-top:6px;" id="calCompassDeg">&#x2014;&#xB0;</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── PANE: NAV2 ALIGNMENT ──────────────────────────────────────────── -->
+      <div class="cal-pane" id="calPane-nav" style="display:none;">
+        <div style="max-width:620px;">
+          <p style="font-size:13px;color:#94a3b8;margin-bottom:16px;">
+            Sends a Nav2 goal <em>distance</em> metres ahead of (or behind) the current AMCL pose.<br>
+            <strong style="color:#e2e8f0;">Fork should lead when moving forward.</strong>
+            Nav2 stack must be running.
+          </p>
+          <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:16px;">
+            <label style="font-size:12px;color:var(--muted);">Distance:
+              <input id="calNavDist" type="number" value="0.4" min="0.1" max="1.5" step="0.1"
+                     style="width:56px;padding:4px 6px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:12px;margin-left:4px;"> m
+            </label>
+            <button id="calNav2Fwd"  class="button" style="background:#2563eb;color:white;padding:6px 18px;">&#x25B6; Nav2 Forward</button>
+            <button id="calNav2Back" class="button" style="padding:6px 18px;">&#x25B6; Nav2 Backward</button>
+            <button id="calNav2Stop" class="button" style="background:#7f1d1d;color:#fecaca;padding:6px 14px;">&#x25A0; Stop</button>
+          </div>
+          <div id="calNavStatus" style="font-size:12px;color:#94a3b8;padding:10px 12px;background:#0f172a;border-radius:8px;border:1px solid #1e293b;min-height:36px;margin-bottom:14px;"></div>
+
+          <div style="padding:12px;background:#0f172a;border-radius:8px;border:1px solid #1e293b;">
+            <div style="font-size:12px;color:#fde68a;font-weight:600;margin-bottom:8px;">Did the robot move with the fork leading?</div>
+            <div style="display:flex;gap:8px;margin-bottom:12px;">
+              <button id="calNavOk"   class="button" style="background:#065f46;border-color:#10b981;color:#6ee7b7;padding:5px 14px;font-size:12px;">&#x2713; Fork led (correct)</button>
+              <button id="calNavFail" class="button" style="background:#7f1d1d;border-color:#ef4444;color:#fecaca;padding:5px 14px;font-size:12px;">&#x2717; Back led (wrong)</button>
+            </div>
+            <div style="display:flex;gap:8px;">
+              <div class="cal-result-tile" id="calTile-nav_forward"  style="flex:1;">
+                <div class="cal-result-label">Nav2 Forward</div>
+                <div class="cal-result-state" id="calState-nav_forward">?</div>
+              </div>
+              <div class="cal-result-tile" id="calTile-nav_backward" style="flex:1;">
+                <div class="cal-result-label">Nav2 Backward</div>
+                <div class="cal-result-state" id="calState-nav_backward">?</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- ── PANE: SETTINGS & SAVE ─────────────────────────────────────────── -->
+      <div class="cal-pane" id="calPane-settings" style="display:none;">
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:32px;align-items:start;">
+
+          <!-- Nav2 bridge knobs -->
+          <div>
+            <h3 style="font-size:13px;font-weight:700;margin-bottom:4px;color:#e2e8f0;">Nav2 Velocity Bridge</h3>
+            <p style="font-size:12px;color:#64748b;margin-bottom:14px;">
+              Controls how <code>cmd_vel</code> is converted to motor PWM.<br>
+              Change these if physical motion is inverted during Nav2 navigation.
+            </p>
+            <label style="display:flex;align-items:center;gap:10px;margin-bottom:10px;cursor:pointer;font-size:13px;">
+              <input type="checkbox" id="calVxFlip" style="width:15px;height:15px;">
+              Negate linear.x
+              <span style="font-size:11px;color:#64748b;">(fork = &#x2212;X in URDF)</span>
+            </label>
+            <label style="display:flex;align-items:center;gap:10px;margin-bottom:20px;cursor:pointer;font-size:13px;">
+              <input type="checkbox" id="calWzFlip" style="width:15px;height:15px;">
+              Negate angular.z
+              <span style="font-size:11px;color:#64748b;">(left/right turn fix)</span>
+            </label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+              <button id="calSaveBtn"  class="button" style="background:#2563eb;color:white;padding:6px 18px;">Save &amp; Apply</button>
+              <button id="calResetBtn" class="button" style="padding:6px 14px;font-size:12px;">Reset Defaults</button>
+            </div>
+            <div id="calSaveStatus" style="font-size:12px;min-height:18px;color:#94a3b8;"></div>
+
+            <div style="margin-top:20px;padding:10px 12px;background:#0f172a;border-radius:8px;border:1px solid #1e293b;">
+              <div style="font-size:11px;color:#64748b;margin-bottom:4px;">Notes / session info</div>
+              <textarea id="calNotes" rows="3"
+                        style="width:100%;box-sizing:border-box;background:#020617;border:1px solid #1e293b;border-radius:6px;color:#e2e8f0;font-size:12px;padding:6px;resize:vertical;"
+                        placeholder="e.g. tested on floor 2, hotspot SSID: xxx ..."></textarea>
+            </div>
+          </div>
+
+          <!-- Test summary -->
+          <div>
+            <h3 style="font-size:13px;font-weight:700;margin-bottom:12px;color:#e2e8f0;">Test Summary</h3>
+            <div id="calSummaryTable" style="font-size:12px;">
+              <div style="color:#64748b;">Run tests in other tabs to see results here.</div>
+            </div>
+            <div style="margin-top:16px;padding:10px 12px;background:#0f172a;border-radius:8px;border:1px solid #1e293b;">
+              <div style="font-size:11px;color:#64748b;margin-bottom:6px;">Quick guide</div>
+              <ul style="font-size:11px;color:#64748b;line-height:1.7;margin:0 0 0 14px;padding:0;">
+                <li>Physical fwd/bk/left/right tests raw ESP32 motor commands.</li>
+                <li>Nav2 Forward/Backward tests the full Nav2 &#x2192; motor pipeline.</li>
+                <li>Physical correct but Nav2 wrong &#x2192; toggle nav flags and save.</li>
+                <li>Both wrong &#x2192; check motor wiring / ESP32 firmware signs.</li>
+                <li>Pose tab &#x2192; verify AMCL heading matches physical robot.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+
+    </section>
+
   </main>
 
   <footer>

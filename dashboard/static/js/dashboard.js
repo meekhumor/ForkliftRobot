@@ -2818,3 +2818,384 @@
     }
   });
 })();
+
+
+// =============================================================================
+// CALIBRATION & ALIGNMENT DEBUG
+// =============================================================================
+(function () {
+  'use strict';
+
+  const _cal = {
+    lastDir:    null,
+    lastNavDir: null,
+    poseTimer:  null,
+    tests: {
+      forward: null, backward: null, left: null, right: null,
+      nav_forward: null, nav_backward: null,
+    },
+  };
+
+  // ── Tab switching ────────────────────────────────────────────────────────────
+  document.querySelectorAll('.cal-tab-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('.cal-tab-btn').forEach(b => b.classList.remove('active'));
+      document.querySelectorAll('.cal-pane').forEach(p => { p.style.display = 'none'; });
+      btn.classList.add('active');
+      const pane = document.getElementById('calPane-' + btn.dataset.pane);
+      if (pane) pane.style.display = '';
+    });
+  });
+
+  // ── D-Pad: physical movement test ────────────────────────────────────────────
+  async function testMove(direction) {
+    const dur = parseFloat(document.getElementById('calDur').value) || 1.0;
+    const spd = parseInt(document.getElementById('calSpd').value)   || 60;
+    const statusEl = document.getElementById('calMoveStatus');
+
+    _cal.lastDir = direction;
+    statusEl.textContent = `Sending ${direction} command...`;
+    statusEl.style.color  = '#fde68a';
+    document.getElementById('calConfirmRow').style.display = 'none';
+
+    try {
+      const r = await fetch('/api/calibration/test/move', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ direction, duration: dur, speed: spd }),
+      });
+      const d = await r.json();
+      if (d.success) {
+        const prompts = {
+          forward:  'Did the FORK lead? (fork = robot front)',
+          backward: 'Did the BACK lead? (fork trailing)',
+          left:     'Did the robot turn LEFT (counter-clockwise)?',
+          right:    'Did the robot turn RIGHT (clockwise)?',
+        };
+        statusEl.textContent = `Moving ${direction} for ${dur}s — observe physical robot.`;
+        statusEl.style.color  = '#38bdf8';
+        document.getElementById('calConfirmPrompt').textContent = prompts[direction] || 'Did it move as expected?';
+        setTimeout(() => {
+          document.getElementById('calConfirmRow').style.display = '';
+        }, dur * 1000 + 400);
+      } else {
+        statusEl.textContent = `ESP32 error: ${d.error || 'failed'}`;
+        statusEl.style.color  = '#ef4444';
+      }
+    } catch (err) {
+      statusEl.textContent = `Network error: ${err.message}`;
+      statusEl.style.color  = '#ef4444';
+    }
+  }
+
+  document.getElementById('calFwd').addEventListener('click',   () => testMove('forward'));
+  document.getElementById('calBack').addEventListener('click',  () => testMove('backward'));
+  document.getElementById('calLeft').addEventListener('click',  () => testMove('left'));
+  document.getElementById('calRight').addEventListener('click', () => testMove('right'));
+  document.getElementById('calStop').addEventListener('click', async () => {
+    await fetch('/api/calibration/test/move', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direction: 'forward', duration: 0.1, speed: 0 }),
+    }).catch(() => {});
+    const statusEl = document.getElementById('calMoveStatus');
+    statusEl.textContent = 'Stopped.';
+    statusEl.style.color  = '#94a3b8';
+    document.getElementById('calConfirmRow').style.display = 'none';
+  });
+
+  // ── Confirm result buttons ───────────────────────────────────────────────────
+  function setTestResult(key, ok) {
+    _cal.tests[key] = ok;
+    const tile  = document.getElementById('calTile-' + key);
+    const state = document.getElementById('calState-' + key);
+    if (tile)  { tile.style.borderColor = ok ? '#10b981' : '#ef4444'; }
+    if (state) {
+      state.textContent = ok ? '✓ OK' : '✗ WRONG';
+      state.style.color = ok ? '#6ee7b7' : '#fca5a5';
+    }
+    _updateSummaryBadge();
+    _updateSummaryTable();
+    fetch('/api/calibration', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ tests: { [key]: ok } }),
+    }).catch(() => {});
+  }
+
+  document.getElementById('calConfirmOk').addEventListener('click', () => {
+    if (!_cal.lastDir) return;
+    setTestResult(_cal.lastDir, true);
+    const st = document.getElementById('calMoveStatus');
+    st.textContent = `✓ ${_cal.lastDir} confirmed correct`;
+    st.style.color  = '#6ee7b7';
+    document.getElementById('calConfirmRow').style.display = 'none';
+  });
+
+  document.getElementById('calConfirmFail').addEventListener('click', () => {
+    if (!_cal.lastDir) return;
+    setTestResult(_cal.lastDir, false);
+    const st = document.getElementById('calMoveStatus');
+    st.textContent = `✗ ${_cal.lastDir} wrong — check Settings tab`;
+    st.style.color  = '#fca5a5';
+    document.getElementById('calConfirmRow').style.display = 'none';
+  });
+
+  // ── Compass canvas ───────────────────────────────────────────────────────────
+  function drawCompass(yawRad) {
+    const canvas = document.getElementById('calCompass');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const W = canvas.width, H = canvas.height;
+    const cx = W / 2, cy = H / 2;
+    const r  = Math.min(cx, cy) - 6;
+
+    ctx.clearRect(0, 0, W, H);
+
+    // Outer ring
+    ctx.strokeStyle = '#334155'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(cx, cy, r, 0, 2 * Math.PI); ctx.stroke();
+
+    // 8 tick marks
+    for (let i = 0; i < 8; i++) {
+      const a = (i / 8) * 2 * Math.PI;
+      ctx.strokeStyle = '#1e293b'; ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(cx + (r - 7) * Math.cos(a), cy + (r - 7) * Math.sin(a));
+      ctx.lineTo(cx +  r      * Math.cos(a), cy +  r      * Math.sin(a));
+      ctx.stroke();
+    }
+
+    // Cardinal labels — screen: right=East, up=North
+    // Map ROS yaw to screen: yaw=0 (East) → screenAngle=0 (right) ✓
+    //                        yaw=π/2 (North) → screenAngle=-π/2 (up) → screen_a = -yaw
+    const cards = [
+      { l: 'N', a: -Math.PI / 2, c: '#f59e0b' },
+      { l: 'E', a:  0,           c: '#64748b' },
+      { l: 'S', a:  Math.PI / 2, c: '#64748b' },
+      { l: 'W', a:  Math.PI,     c: '#64748b' },
+    ];
+    ctx.font = 'bold 11px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const lr = r - 14;
+    cards.forEach(c => {
+      ctx.fillStyle = c.c;
+      ctx.fillText(c.l, cx + lr * Math.cos(c.a), cy + lr * Math.sin(c.a));
+    });
+
+    // Arrow — convert ROS yaw to screen angle: screenAngle = -yawRad
+    const sa  = -yawRad;
+    const aLen = r * 0.58;
+    const ax  = cx + aLen * Math.cos(sa);
+    const ay  = cy + aLen * Math.sin(sa);
+
+    // Arrow shaft
+    ctx.strokeStyle = '#38bdf8'; ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.moveTo(cx - 6 * Math.cos(sa), cy - 6 * Math.sin(sa));
+    ctx.lineTo(ax, ay);
+    ctx.stroke();
+
+    // Arrowhead
+    const hLen = 10, hAng = Math.PI / 6;
+    ctx.fillStyle = '#38bdf8';
+    ctx.beginPath();
+    ctx.moveTo(ax, ay);
+    ctx.lineTo(ax - hLen * Math.cos(sa - hAng), ay - hLen * Math.sin(sa - hAng));
+    ctx.lineTo(ax - hLen * Math.cos(sa + hAng), ay - hLen * Math.sin(sa + hAng));
+    ctx.closePath(); ctx.fill();
+
+    // "FORK" label near arrowhead
+    ctx.font = '9px sans-serif'; ctx.fillStyle = '#f59e0b';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    const fl = aLen + 13;
+    ctx.fillText('FORK', cx + fl * Math.cos(sa), cy + fl * Math.sin(sa));
+
+    // Centre dot
+    ctx.fillStyle = '#475569';
+    ctx.beginPath(); ctx.arc(cx, cy, 3, 0, 2 * Math.PI); ctx.fill();
+  }
+
+  // ── Pose refresh ─────────────────────────────────────────────────────────────
+  async function refreshPose() {
+    try {
+      const r = await fetch('/api/calibration/pose');
+      const d = await r.json();
+      if (d.success) {
+        document.getElementById('calPoseX').textContent       = d.x.toFixed(3) + ' m';
+        document.getElementById('calPoseY').textContent       = d.y.toFixed(3) + ' m';
+        document.getElementById('calPoseYaw').textContent     = d.yaw.toFixed(4) + ' rad';
+        document.getElementById('calPoseYawDeg').textContent  = d.yaw_deg + '°';
+        document.getElementById('calPoseCompass').textContent = d.compass;
+        document.getElementById('calCompassDeg').textContent  = d.yaw_deg + '°';
+        drawCompass(d.yaw);
+        const sync = document.getElementById('calHeadingSyncStatus');
+        sync.textContent = `Heading: ${d.yaw_deg}° (${d.compass}).  If this matches your fork direction → heading sync OK ✓`;
+        sync.style.color = '#6ee7b7';
+      } else {
+        document.getElementById('calPoseCompass').textContent = 'Error: ' + d.error;
+        document.getElementById('calPoseCompass').style.color = '#ef4444';
+        document.getElementById('calHeadingSyncStatus').textContent = '';
+      }
+    } catch (err) {
+      document.getElementById('calPoseCompass').textContent = 'Network error';
+    }
+  }
+
+  document.getElementById('calPoseRefresh').addEventListener('click', refreshPose);
+  document.getElementById('calPoseAutoRefresh').addEventListener('change', e => {
+    clearInterval(_cal.poseTimer);
+    if (e.target.checked) _cal.poseTimer = setInterval(refreshPose, 2000);
+  });
+
+  // ── Nav2 alignment test ───────────────────────────────────────────────────────
+  async function testNav2(direction) {
+    const dist     = parseFloat(document.getElementById('calNavDist').value) || 0.4;
+    const statusEl = document.getElementById('calNavStatus');
+    _cal.lastNavDir = direction;
+
+    statusEl.textContent = `Sending Nav2 ${direction} goal (${dist} m)...`;
+    statusEl.style.color  = '#fde68a';
+
+    try {
+      const r = await fetch('/api/calibration/test/nav', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ direction, dist }),
+      });
+      const d = await r.json();
+      if (d.success) {
+        const g = d.goal;
+        statusEl.textContent = `Nav2 goal sent → (${g.x}, ${g.y}, ${g.yaw_deg}°).  Observe: fork should lead.`;
+        statusEl.style.color  = '#38bdf8';
+      } else {
+        statusEl.textContent = `Error: ${d.error}`;
+        statusEl.style.color  = '#ef4444';
+      }
+    } catch (err) {
+      statusEl.textContent = `Network error: ${err.message}`;
+      statusEl.style.color  = '#ef4444';
+    }
+  }
+
+  document.getElementById('calNav2Fwd').addEventListener('click',  () => testNav2('forward'));
+  document.getElementById('calNav2Back').addEventListener('click', () => testNav2('backward'));
+  document.getElementById('calNav2Stop').addEventListener('click', async () => {
+    await fetch('/api/calibration/test/nav/stop', { method: 'POST' }).catch(() => {});
+    const st = document.getElementById('calNavStatus');
+    st.textContent = 'Stopped.'; st.style.color = '#94a3b8';
+  });
+
+  document.getElementById('calNavOk').addEventListener('click', () => {
+    if (_cal.lastNavDir) setTestResult('nav_' + _cal.lastNavDir, true);
+  });
+  document.getElementById('calNavFail').addEventListener('click', () => {
+    if (_cal.lastNavDir) setTestResult('nav_' + _cal.lastNavDir, false);
+  });
+
+  // ── Settings: load / save ─────────────────────────────────────────────────────
+  async function loadCalibration() {
+    try {
+      const r = await fetch('/api/calibration');
+      const d = await r.json();
+      if (!d.success) return;
+      document.getElementById('calVxFlip').checked = !!d.nav_vx_flip;
+      document.getElementById('calWzFlip').checked = !!d.nav_wz_flip;
+      if (d.notes) document.getElementById('calNotes').value = d.notes;
+      if (d.tests) {
+        for (const [k, v] of Object.entries(d.tests)) {
+          if (v === null || v === undefined) continue;
+          _cal.tests[k] = v;
+          const tile  = document.getElementById('calTile-' + k);
+          const state = document.getElementById('calState-' + k);
+          if (tile)  tile.style.borderColor   = v ? '#10b981' : '#ef4444';
+          if (state) {
+            state.textContent = v ? '✓ OK' : '✗ WRONG';
+            state.style.color = v ? '#6ee7b7' : '#fca5a5';
+          }
+        }
+        _updateSummaryBadge();
+        _updateSummaryTable();
+      }
+    } catch (_) {}
+  }
+
+  document.getElementById('calSaveBtn').addEventListener('click', async () => {
+    const statusEl = document.getElementById('calSaveStatus');
+    const payload  = {
+      nav_vx_flip: document.getElementById('calVxFlip').checked,
+      nav_wz_flip: document.getElementById('calWzFlip').checked,
+      notes:       document.getElementById('calNotes').value,
+    };
+    try {
+      const r = await fetch('/api/calibration', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const d = await r.json();
+      statusEl.style.color = d.success ? '#6ee7b7' : '#ef4444';
+      statusEl.textContent = d.success
+        ? '✓ Saved. Nav2 bridge applies on next sync (~4 s).'
+        : `Error: ${d.error}`;
+      if (d.success) setTimeout(() => { statusEl.textContent = ''; }, 5000);
+    } catch (err) {
+      statusEl.textContent = `Error: ${err.message}`;
+      statusEl.style.color  = '#ef4444';
+    }
+  });
+
+  document.getElementById('calResetBtn').addEventListener('click', () => {
+    document.getElementById('calVxFlip').checked = true;
+    document.getElementById('calWzFlip').checked = true;
+    const st = document.getElementById('calSaveStatus');
+    st.textContent = 'Defaults restored in UI — click Save & Apply to write.';
+    st.style.color  = '#fde68a';
+  });
+
+  // ── Summary badge & table ─────────────────────────────────────────────────────
+  function _updateSummaryBadge() {
+    const badge = document.getElementById('calSummaryBadge');
+    const vals  = Object.values(_cal.tests).filter(v => v !== null);
+    if (vals.length === 0) {
+      badge.textContent = 'NOT TESTED';
+      badge.style.background = '#1e293b'; badge.style.color = '#94a3b8';
+    } else if (vals.some(v => v === false)) {
+      const n = vals.filter(v => !v).length;
+      badge.textContent = `${n} FAIL${n > 1 ? 'S' : ''}`;
+      badge.style.background = '#7f1d1d'; badge.style.color = '#fca5a5';
+    } else if (vals.every(v => v === true)) {
+      badge.textContent = `ALL PASS (${vals.length})`;
+      badge.style.background = '#065f46'; badge.style.color = '#6ee7b7';
+    } else {
+      badge.textContent = `${vals.length} TESTED`;
+      badge.style.background = '#1e3a8a'; badge.style.color = '#93c5fd';
+    }
+  }
+
+  function _updateSummaryTable() {
+    const el = document.getElementById('calSummaryTable');
+    if (!el) return;
+    const labels = {
+      forward: '↑ Forward', backward: '↓ Backward',
+      left: '← Turn Left', right: '→ Turn Right',
+      nav_forward: 'Nav2 Forward', nav_backward: 'Nav2 Backward',
+    };
+    el.innerHTML = Object.entries(_cal.tests).map(([k, v]) => {
+      const icon  = v === null ? '?' : v ? '✓' : '✗';
+      const color = v === null ? '#475569' : v ? '#6ee7b7' : '#fca5a5';
+      return `<div style="display:flex;justify-content:space-between;padding:5px 0;border-bottom:1px solid #1e293b;font-size:12px;">
+        <span style="color:#94a3b8;">${labels[k] || k}</span>
+        <span style="font-weight:700;color:${color};">${icon}</span>
+      </div>`;
+    }).join('');
+  }
+
+  // ── Init ─────────────────────────────────────────────────────────────────────
+  function init() {
+    loadCalibration();
+    _updateSummaryTable();
+    drawCompass(0);  // default: pointing East
+  }
+
+  if (document.readyState === 'loading')
+    document.addEventListener('DOMContentLoaded', init);
+  else
+    init();
+})();

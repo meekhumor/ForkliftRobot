@@ -3120,6 +3120,194 @@ def api_voice_mission():
                    **mission.status())
 
 
+# =============================================================================
+# CALIBRATION & ALIGNMENT
+# =============================================================================
+
+CALIBRATION_FILE = PROJECT / "calibration.json"
+
+_CAL_DEFAULTS: dict = {
+    "nav_vx_flip": True,   # negate linear.x in cmd_vel bridge (fork = -X in URDF)
+    "nav_wz_flip": True,   # negate angular.z in cmd_vel bridge
+    "tests": {
+        "forward":      None,
+        "backward":     None,
+        "left":         None,
+        "right":        None,
+        "nav_forward":  None,
+        "nav_backward": None,
+    },
+    "notes": "",
+}
+
+
+def _load_calibration() -> dict:
+    try:
+        data = json.loads(CALIBRATION_FILE.read_text())
+        merged = dict(_CAL_DEFAULTS)
+        merged.update({k: v for k, v in data.items() if k in _CAL_DEFAULTS})
+        merged["tests"] = dict(_CAL_DEFAULTS["tests"])
+        merged["tests"].update(data.get("tests", {}))
+        return merged
+    except Exception:
+        return {k: (dict(v) if isinstance(v, dict) else v) for k, v in _CAL_DEFAULTS.items()}
+
+
+calibration_config: dict = _load_calibration()
+
+_cal_nav_proc: "subprocess.Popen | None" = None
+
+
+@app.route("/api/calibration", methods=["GET"])
+def api_calibration_get():
+    return jsonify(success=True, **calibration_config)
+
+
+@app.route("/api/calibration", methods=["POST"])
+def api_calibration_post():
+    global calibration_config
+    data = request.get_json() or {}
+    if "nav_vx_flip" in data:
+        calibration_config["nav_vx_flip"] = bool(data["nav_vx_flip"])
+    if "nav_wz_flip" in data:
+        calibration_config["nav_wz_flip"] = bool(data["nav_wz_flip"])
+    if "notes" in data:
+        calibration_config["notes"] = str(data["notes"])
+    if "tests" in data and isinstance(data["tests"], dict):
+        calibration_config["tests"].update(data["tests"])
+    try:
+        CALIBRATION_FILE.write_text(json.dumps(calibration_config, indent=2))
+    except Exception as e:
+        return jsonify(success=False, error=str(e)), 500
+    return jsonify(success=True, **calibration_config)
+
+
+@app.route("/api/calibration/test/move", methods=["POST"])
+def api_cal_test_move():
+    data      = request.get_json() or {}
+    direction = data.get("direction", "forward")
+    duration  = float(data.get("duration", 1.0))
+    speed     = int(data.get("speed", 60))
+    duration  = max(0.05, min(duration, 5.0))
+    speed     = max(0, min(speed, 150))
+    if speed == 0:
+        # Explicit stop — ignore duration and just send 0,0
+        def _stop_run():
+            send_esp32_drive(0, 0)
+        threading.Thread(target=_stop_run, daemon=True).start()
+        return jsonify(success=True, direction="stop", duration=0, left=0, right=0)
+
+    speed = max(20, speed)  # enforce deadband for actual moves
+
+    _cmds: dict = {
+        "forward":  ( speed,  speed),
+        "backward": (-speed, -speed),
+        "left":     (-speed,  speed),
+        "right":    ( speed, -speed),
+    }
+    if direction not in _cmds:
+        return jsonify(success=False, error="unknown direction"), 400
+
+    l, r = _cmds[direction]
+
+    def _run():
+        send_esp32_drive(l, r)
+        time.sleep(duration)
+        send_esp32_drive(0, 0)
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify(success=True, direction=direction, duration=duration, left=l, right=r)
+
+
+@app.route("/api/calibration/pose", methods=["GET"])
+def api_cal_pose():
+    pose = mission._current_amcl_pose()
+    if pose is None:
+        return jsonify(success=False, error="AMCL not running or no pose available")
+    yaw_deg = round(math.degrees(pose["yaw"]), 1)
+    # Compass label: ROS yaw=0 → East, π/2 → North
+    idx = int(((pose["yaw"] + math.pi) / (2 * math.pi)) * 8 + 0.5) % 8
+    compass = ["W", "SW", "S", "SE", "E", "NE", "N", "NW"][idx]
+    return jsonify(
+        success = True,
+        x       = round(pose["x"],  3),
+        y       = round(pose["y"],  3),
+        yaw     = round(pose["yaw"], 4),
+        yaw_deg = yaw_deg,
+        compass = compass,
+    )
+
+
+@app.route("/api/calibration/test/nav", methods=["POST"])
+def api_cal_test_nav():
+    global _cal_nav_proc
+    data      = request.get_json() or {}
+    direction = data.get("direction", "forward")
+    dist      = float(data.get("dist", 0.4))
+    dist      = max(0.1, min(dist, 1.5))
+
+    pose = mission._current_amcl_pose()
+    if pose is None:
+        return jsonify(success=False, error="AMCL not running — start Nav2 stack first"), 503
+
+    yaw = pose["yaw"]
+    if direction == "backward":
+        yaw = math.atan2(math.sin(yaw + math.pi), math.cos(yaw + math.pi))
+
+    goal_x   = round(pose["x"] + dist * math.cos(yaw), 3)
+    goal_y   = round(pose["y"] + dist * math.sin(yaw), 3)
+    goal_yaw = round(yaw, 4)
+    qz = math.sin(goal_yaw / 2.0)
+    qw = math.cos(goal_yaw / 2.0)
+
+    if _cal_nav_proc and _cal_nav_proc.poll() is None:
+        _cal_nav_proc.terminate()
+
+    goal_msg = {
+        "pose": {
+            "header": {"frame_id": "map"},
+            "pose": {
+                "position":    {"x": goal_x, "y": goal_y, "z": 0.0},
+                "orientation": {"x": 0.0, "y": 0.0, "z": qz, "w": qw},
+            },
+        }
+    }
+    cmd = (
+        f"source {ROS_SETUP} 2>/dev/null; source {WS_SETUP} 2>/dev/null; "
+        f"ros2 action send_goal /navigate_to_pose "
+        f"nav2_msgs/action/NavigateToPose {shlex.quote(json.dumps(goal_msg))}"
+    )
+    _cal_nav_proc = subprocess.Popen(
+        ["bash", "-lc", cmd],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return jsonify(
+        success   = True,
+        goal      = {"x": goal_x, "y": goal_y, "yaw_deg": round(math.degrees(goal_yaw), 1)},
+        direction = direction,
+        dist      = dist,
+    )
+
+
+@app.route("/api/calibration/test/nav/stop", methods=["POST"])
+def api_cal_test_nav_stop():
+    global _cal_nav_proc
+    if _cal_nav_proc and _cal_nav_proc.poll() is None:
+        _cal_nav_proc.terminate()
+        _cal_nav_proc = None
+    # Cancel via ROS action client
+    cmd = (
+        f"source {ROS_SETUP} 2>/dev/null; source {WS_SETUP} 2>/dev/null; "
+        f"ros2 topic pub --once /cmd_vel geometry_msgs/msg/Twist "
+        f"'{{linear: {{x: 0.0, y: 0.0, z: 0.0}}, angular: {{x: 0.0, y: 0.0, z: 0.0}}}}' 2>/dev/null"
+    )
+    subprocess.Popen(["bash", "-lc", cmd], start_new_session=True,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return jsonify(success=True)
+
+
 if __name__ == "__main__":
     try:
         start_process("rosbridge")
