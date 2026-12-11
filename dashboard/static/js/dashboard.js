@@ -1910,10 +1910,11 @@
             }
         }
 
-        // Nav goal info
+        // Nav goal info + target ID
         const ng = d.nav_goal || {};
         if (autoDockNavInfoEl && ng.x != null) {
-            autoDockNavInfoEl.textContent = `(${ng.x.toFixed(1)}, ${ng.y.toFixed(1)})`;
+            const idSuffix = d.target_id != null ? ` · ID ${d.target_id}` : " · any ID";
+            autoDockNavInfoEl.textContent = `(${ng.x.toFixed(1)}, ${ng.y.toFixed(1)})${idSuffix}`;
         }
 
         // ArUco telemetry (from nested approach status)
@@ -1962,11 +1963,13 @@
     });
 
     autoDockStartBtn?.addEventListener("click", async () => {
-        const x       = parseFloat(document.getElementById("nav-x")?.value) || 0.0;
-        const y       = parseFloat(document.getElementById("nav-y")?.value) || 0.0;
-        const yaw     = parseFloat(document.getElementById("nav-yaw")?.value) || 0.0;
-        const stopCm  = parseFloat(document.getElementById("autoDockStopCm")?.value) || 11.0;
-        const earlyCm = parseFloat(document.getElementById("autoDockEarlyCm")?.value) || 150.0;
+        const x          = parseFloat(document.getElementById("nav-x")?.value) || 0.0;
+        const y          = parseFloat(document.getElementById("nav-y")?.value) || 0.0;
+        const yaw        = parseFloat(document.getElementById("nav-yaw")?.value) || 0.0;
+        const stopCm     = parseFloat(document.getElementById("autoDockStopCm")?.value) || 11.0;
+        const earlyCm    = parseFloat(document.getElementById("autoDockEarlyCm")?.value) || 150.0;
+        const rawId      = document.getElementById("autoDockTargetId")?.value?.trim();
+        const target_id  = rawId !== "" && rawId != null ? parseInt(rawId, 10) : null;
 
         if (x === 0 && y === 0) {
             if (!confirm("Nav goal is (0, 0). Did you set a goal on the map?")) return;
@@ -1976,7 +1979,8 @@
             const resp = await fetch("/api/autodock/start", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ x, y, yaw, stop_cm: stopCm, early_cm: earlyCm }),
+                body: JSON.stringify({ x, y, yaw, stop_cm: stopCm, early_cm: earlyCm,
+                                       target_id }),
             });
             updateAutoDockUI(await resp.json());
         } catch (e) {

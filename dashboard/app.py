@@ -2180,7 +2180,8 @@ class AutoDockPipeline:
         self.nav_goal     = {}
         self.stop_cm      = 11.0
         self.early_cm     = self.ARUCO_EARLY_CM
-        self.flip_heading = False   # flip AMCL yaw 180° before nav (same as Mission flip)
+        self.target_id    = None   # None = any ArUco; int = specific marker only
+        self.flip_heading = False  # flip AMCL yaw 180° before nav (same as Mission flip)
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
@@ -2197,26 +2198,65 @@ class AutoDockPipeline:
                 "nav_goal":     self.nav_goal,
                 "stop_cm":      self.stop_cm,
                 "early_cm":     self.early_cm,
+                "target_id":    self.target_id,
                 "flip_heading": self.flip_heading,
                 "running":      self.running(),
                 "approach":     self.approach.status(),
             }
 
     def start(self, x: float, y: float, yaw: float,
-              stop_cm: float = 11.0, early_cm: float = ARUCO_EARLY_CM):
+              stop_cm: float = 11.0, early_cm: float = ARUCO_EARLY_CM,
+              target_id: int = None):
         with self.lock:
             if self.running():
                 raise RuntimeError("Auto-dock already running")
-            self.nav_goal = {"x": x, "y": y, "yaw": yaw}
-            self.stop_cm  = float(stop_cm)
-            self.early_cm = float(early_cm)
+            self.nav_goal  = {"x": x, "y": y, "yaw": yaw}
+            self.stop_cm   = float(stop_cm)
+            self.early_cm  = float(early_cm)
+            self.target_id = int(target_id) if target_id is not None else None
             self._stop_requested = False
             self.state   = "NAVIGATING"
-            self.message = f"Navigating to ({x:.2f}, {y:.2f})…"
+            id_str = f"ID {self.target_id}" if self.target_id is not None else "any marker"
+            self.message = f"Navigating to ({x:.2f}, {y:.2f}) — target {id_str}…"
             self.camera.set_aruco_enabled(True)
             self.camera.start()
             self.thread = threading.Thread(target=self._loop, daemon=True)
             self.thread.start()
+
+    def _scan_for_marker(self, target_id: int = None, timeout_s: float = 15.0) -> bool:
+        """Rotate slowly to find the target ArUco marker.
+        target_id=None accepts any marker. Returns True when found."""
+        scan_speed = ArucoApproach.SCAN_SPEED
+        tick       = 0.10
+        elapsed    = 0.0
+        label = f"ID {target_id}" if target_id is not None else "any marker"
+        with self.lock:
+            self.message = f"Scanning for ArUco {label}…"
+        while elapsed < timeout_s:
+            with self.lock:
+                if self._stop_requested:
+                    break
+            with self.camera.lock:
+                fresh = (time.time() - self.camera.last_frame_time) <= 0.5
+                dets  = list(self.camera.detections) if fresh else []
+            if target_id is not None:
+                hits = [d for d in dets if d.get("id") == target_id]
+            else:
+                hits = dets
+            if hits:
+                send_esp32_drive(0, 0)
+                dist = hits[0].get("distance_cm") or 0
+                with self.lock:
+                    self.message = f"Found ArUco {label} at {dist:.0f} cm — starting approach"
+                time.sleep(0.3)
+                return True
+            send_esp32_drive(scan_speed, -scan_speed)
+            with self.lock:
+                self.message = f"Scanning for ArUco {label}… {timeout_s - elapsed:.0f}s"
+            time.sleep(tick)
+            elapsed += tick
+        send_esp32_drive(0, 0)
+        return False
 
     def stop(self, reason: str = "Stopped by user"):
         was_running = self.running()
@@ -2287,33 +2327,51 @@ class AutoDockPipeline:
                 self._nav_proc = proc
 
             # ── Phase 1: Wait for nav complete or ArUco early trigger ────────
+            # If target_id is set, only the specific marker triggers early exit.
+            # If target_id is None, any detected marker triggers (old behaviour).
+            with self.lock:
+                tid = self.target_id
+            id_label = f"ID {tid}" if tid is not None else "any marker"
             aruco_triggered = False
+
             while True:
                 with self.lock:
                     if self._stop_requested:
                         MissionPipeline._kill_proc_group(proc)
                         return
 
-                if proc.poll() is not None:         # nav action finished
+                if proc.poll() is not None:         # Nav2 action completed
+                    _dlog("nav_debug",
+                          f"AUTODOCK NAV DONE  target={id_label} → scanning")
+                    self._scan_for_marker(target_id=tid)
                     break
 
-                # ArUco early-trigger check
+                # ArUco early-trigger: ID-filtered when target_id is set
                 with self.camera.lock:
                     fresh = (time.time() - self.camera.last_frame_time) <= 0.5
                     dets  = list(self.camera.detections) if fresh else []
-                if dets:
-                    nearest_cm = dets[0].get("distance_cm") or 9999
+                if tid is not None:
+                    candidates = [d for d in dets if d.get("id") == tid]
+                else:
+                    candidates = dets
+
+                nearest_cm = 9999
+                if candidates:
+                    nearest_cm = candidates[0].get("distance_cm") or 9999
                     if nearest_cm < self.early_cm:
                         aruco_triggered = True
                         MissionPipeline._kill_proc_group(proc)
                         send_esp32_cmd("S")
+                        _dlog("nav_debug",
+                              f"AUTODOCK EARLY TRIGGER  {id_label}  "
+                              f"{nearest_cm:.0f}cm < {self.early_cm:.0f}cm")
                         break
 
                 with self.lock:
                     self.message = (
-                        f"ArUco at {nearest_cm:.0f} cm — switching to approach"
+                        f"ArUco {id_label} at {nearest_cm:.0f} cm — switching to approach"
                         if aruco_triggered else
-                        f"Navigating to ({nav['x']:.1f}, {nav['y']:.1f})…"
+                        f"Navigating to ({nav['x']:.1f}, {nav['y']:.1f})… [{id_label}]"
                     )
                 time.sleep(0.3)
 
@@ -2324,13 +2382,13 @@ class AutoDockPipeline:
             # ── Phase 2: ArUco approach ──────────────────────────────────────
             with self.lock:
                 self.state   = "APPROACHING"
-                self.message = "ArUco approach starting…"
+                self.message = f"ArUco approach starting — {id_label}…"
 
             if self.approach.running():
                 self.approach.stop("Auto-dock taking over")
                 time.sleep(0.3)
 
-            self.approach.start(stop_cm=self.stop_cm)
+            self.approach.start(stop_cm=self.stop_cm, target_id=tid)
 
             while self.approach.running():
                 with self.lock:
@@ -2360,14 +2418,17 @@ auto_dock = AutoDockPipeline(csi_camera, aruco_approach)
 
 @app.route("/api/autodock/start", methods=["POST"])
 def api_autodock_start():
-    data     = request.get_json() or {}
-    x        = float(data.get("x",        0.0))
-    y        = float(data.get("y",        0.0))
-    yaw      = float(data.get("yaw",      0.0))
-    stop_cm  = float(data.get("stop_cm",  11.0))
-    early_cm = float(data.get("early_cm", AutoDockPipeline.ARUCO_EARLY_CM))
+    data      = request.get_json() or {}
+    x         = float(data.get("x",        0.0))
+    y         = float(data.get("y",        0.0))
+    yaw       = float(data.get("yaw",      0.0))
+    stop_cm   = float(data.get("stop_cm",  11.0))
+    early_cm  = float(data.get("early_cm", AutoDockPipeline.ARUCO_EARLY_CM))
+    raw_id    = data.get("target_id")
+    target_id = int(raw_id) if raw_id is not None else None
     try:
-        auto_dock.start(x, y, yaw, stop_cm=stop_cm, early_cm=early_cm)
+        auto_dock.start(x, y, yaw, stop_cm=stop_cm, early_cm=early_cm,
+                        target_id=target_id)
     except RuntimeError as exc:
         return jsonify(success=False, error=str(exc)), 409
     return jsonify(success=True, **auto_dock.status())
