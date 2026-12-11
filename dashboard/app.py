@@ -2175,25 +2175,31 @@ class AutoDockPipeline:
         self.thread   = None
         self._stop_requested = False
         self._nav_proc       = None
-        self.state   = "IDLE"
-        self.message = "Idle"
-        self.nav_goal   = {}
-        self.stop_cm    = 11.0
-        self.early_cm   = self.ARUCO_EARLY_CM
+        self.state        = "IDLE"
+        self.message      = "Idle"
+        self.nav_goal     = {}
+        self.stop_cm      = 11.0
+        self.early_cm     = self.ARUCO_EARLY_CM
+        self.flip_heading = False   # flip AMCL yaw 180° before nav (same as Mission flip)
 
     def running(self):
         return self.thread is not None and self.thread.is_alive()
 
+    def set_flip(self, on: bool) -> None:
+        with self.lock:
+            self.flip_heading = bool(on)
+
     def status(self):
         with self.lock:
             return {
-                "state":    self.state,
-                "message":  self.message,
-                "nav_goal": self.nav_goal,
-                "stop_cm":  self.stop_cm,
-                "early_cm": self.early_cm,
-                "running":  self.running(),
-                "approach": self.approach.status(),
+                "state":        self.state,
+                "message":      self.message,
+                "nav_goal":     self.nav_goal,
+                "stop_cm":      self.stop_cm,
+                "early_cm":     self.early_cm,
+                "flip_heading": self.flip_heading,
+                "running":      self.running(),
+                "approach":     self.approach.status(),
             }
 
     def start(self, x: float, y: float, yaw: float,
@@ -2228,6 +2234,31 @@ class AutoDockPipeline:
 
     def _loop(self):
         try:
+            # Apply heading flip before navigation if the toggle is on.
+            # Reads the live AMCL pose, rotates yaw 180°, and re-publishes
+            # /initialpose so Nav2 plans from the correct orientation.
+            with self.lock:
+                do_flip = self.flip_heading
+            if do_flip:
+                with self.lock:
+                    self.message = "Flipping map heading 180°…"
+                pose = mission._current_amcl_pose()
+                if pose is not None:
+                    flipped_yaw = math.atan2(
+                        math.sin(pose["yaw"] + math.pi),
+                        math.cos(pose["yaw"] + math.pi),
+                    )
+                    _dlog("nav_debug",
+                          f"AUTODOCK FLIP  ({pose['x']:.2f}, {pose['y']:.2f})  "
+                          f"yaw {pose['yaw']:.2f} → {flipped_yaw:.2f}")
+                    mission._publish_initial_pose(
+                        {"x": pose["x"], "y": pose["y"], "yaw": flipped_yaw}
+                    )
+                else:
+                    _dlog("nav_debug", "AUTODOCK FLIP skipped — could not read /amcl_pose")
+                with self.lock:
+                    self.message = "Map heading flipped — navigating…"
+
             nav = self.nav_goal
             qz  = math.sin(nav["yaw"] / 2.0)
             qw  = math.cos(nav["yaw"] / 2.0)
@@ -2350,6 +2381,13 @@ def api_autodock_stop():
 
 @app.route("/api/autodock/status", methods=["GET"])
 def api_autodock_status():
+    return jsonify(success=True, **auto_dock.status())
+
+
+@app.route("/api/autodock/flip", methods=["POST"])
+def api_autodock_flip():
+    data = request.get_json() or {}
+    auto_dock.set_flip(bool(data.get("flip_heading", False)))
     return jsonify(success=True, **auto_dock.status())
 
 

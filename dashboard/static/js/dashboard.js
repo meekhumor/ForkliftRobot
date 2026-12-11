@@ -1886,6 +1886,9 @@
         FAILED:      { bg: "#7f1d1d", fg: "#fecaca" },
     };
 
+    // Track when user just toggled flip so status poll doesn't overwrite it
+    let _dockFlipPendingUntil = 0;
+
     function updateAutoDockUI(d) {
         const state   = (d.state || "IDLE").toUpperCase();
         const running = !!d.running;
@@ -1898,6 +1901,14 @@
         }
         if (autoDockPhaseEl) autoDockPhaseEl.textContent = state;
         if (autoDockMsgEl)   autoDockMsgEl.textContent   = d.message || "";
+
+        // Sync flip toggle from backend (skip briefly after a local click)
+        if (Date.now() > _dockFlipPendingUntil) {
+            const cb = document.getElementById("autoDockFlipToggle");
+            if (cb && d.flip_heading !== undefined && cb.checked !== !!d.flip_heading) {
+                cb.checked = !!d.flip_heading;
+            }
+        }
 
         // Nav goal info
         const ng = d.nav_goal || {};
@@ -1936,6 +1947,19 @@
         document.getElementById(id)?.addEventListener("change", syncAutoDockGoalDisplay);
     });
     syncAutoDockGoalDisplay();
+
+    // Flip heading toggle — POST to backend immediately on change
+    document.getElementById("autoDockFlipToggle")?.addEventListener("change", async (e) => {
+        _dockFlipPendingUntil = Date.now() + 1500;
+        try {
+            const r = await fetch("/api/autodock/flip", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ flip_heading: e.target.checked }),
+            });
+            updateAutoDockUI(await r.json());
+        } catch (err) { console.error("autodock flip:", err); }
+    });
 
     autoDockStartBtn?.addEventListener("click", async () => {
         const x       = parseFloat(document.getElementById("nav-x")?.value) || 0.0;
