@@ -141,8 +141,11 @@ class CmdVelToESP32(Node):
             vx = 0.0
             wz = 0.0
         else:
-            vx = self.target_vx
-            wz = self.target_wz
+            # Negate both vx and wz: the robot's physical forward (fork) is 180°
+            # opposite to its URDF base_link +X direction, so both linear and
+            # angular must be flipped so Nav2 "forward/left" = physical fork-forward/left.
+            vx = -self.target_vx
+            wz = -self.target_wz
 
         # Differential kinematics
         v_left = vx - (wz * self.wheel_sep / 2.0)
