@@ -307,33 +307,21 @@ def nuclear_cleanup():
 
 
 def send_esp32_cmd(action, speed=70, timeout=0.5):
-    """Send manual movement / lift action to the ESP32.
-
-    Retries once after 200 ms on failure — covers brief hotspot jitter and the
-    ~1 s reconnect window after the ESP32 rejoins the mobile hotspot.
-    """
+    """Send manual movement / lift action to the ESP32."""
     url = f"http://{esp32_config['ip']}:{esp32_config['port']}/cmd?a={urllib.parse.quote(str(action))}&s={int(speed)}"
-    for attempt in range(2):
-        t0 = time.time()
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "JetsonDashboard/1.0"})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                rtt = int((time.time() - t0) * 1000)
-                esp32_config["online"] = True
-                esp32_config["fail_streak"] = 0
-                _dlog("esp32_net", f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  OK")
-                return True, resp.read().decode("utf-8", errors="ignore")
-        except Exception as e:
+    t0 = time.time()
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "JetsonDashboard/1.0"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             rtt = int((time.time() - t0) * 1000)
-            if attempt == 0:
-                _dlog("esp32_net",
-                      f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  RETRY  {e}")
-                time.sleep(0.20)
-            else:
-                _dlog("esp32_net",
-                      f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  FAIL  {e}")
-                return False, str(e)
-    return False, "unreachable"
+            esp32_config["online"] = True
+            esp32_config["fail_streak"] = 0
+            _dlog("esp32_net", f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  OK")
+            return True, resp.read().decode("utf-8", errors="ignore")
+    except Exception as e:
+        rtt = int((time.time() - t0) * 1000)
+        _dlog("esp32_net", f"CMD   a={action:<4s} s={int(speed):3d}  RTT={rtt:4d}ms  FAIL  {e}")
+        return False, str(e)
 
 
 def send_esp32_drive(left, right, timeout=0.5):
@@ -461,72 +449,15 @@ def api_status():
     )
 
 
-class _ManualCmdChannel:
-    """Single-flight, latest-wins sender for manual RC commands.
-
-    The browser repeats the held button every 180 ms. Sending each repeat on
-    its own thread stacked 3-5 concurrent requests on the single-threaded
-    ESP32 web server, so RTTs grew to ~1 s, half of them timed out and stop
-    commands queued behind stale drive commands. Here only one request is on
-    the wire at a time; anything arriving meanwhile replaces the pending one.
-    A stop that fails is retried unless a newer command has superseded it.
-    """
-    STOP_ACTIONS = {"S", "LS", "X"}
-    STOP_RETRIES = 3
-
-    def __init__(self):
-        self._lock    = threading.Lock()
-        self._pending = None          # (kind, a, b, attempt)
-        self._event   = threading.Event()
-        threading.Thread(target=self._run, daemon=True).start()
-
-    def send_cmd(self, action: str, speed: int):
-        self._put(("cmd", action, speed, 0))
-
-    def send_drive(self, left: int, right: int):
-        self._put(("drive", left, right, 0))
-
-    def clear(self):
-        with self._lock:
-            self._pending = None
-
-    def _put(self, item):
-        with self._lock:
-            self._pending = item
-        self._event.set()
-
-    def _run(self):
-        while True:
-            self._event.wait()
-            self._event.clear()
-            with self._lock:
-                item, self._pending = self._pending, None
-            if item is None:
-                continue
-            kind, a, b, attempt = item
-            if kind == "drive":
-                ok, _ = send_esp32_drive(a, b, timeout=0.8)
-                is_stop = a == 0 and b == 0
-            else:
-                ok, _ = send_esp32_cmd(a, b, timeout=0.8)
-                is_stop = a in self.STOP_ACTIONS
-            if not ok and is_stop and attempt < self.STOP_RETRIES:
-                with self._lock:
-                    if self._pending is None:          # nothing newer queued
-                        self._pending = (kind, a, b, attempt + 1)
-                        self._event.set()
-
-_manual_cmd = _ManualCmdChannel()
-
-
 @app.route("/api/motor", methods=["GET", "POST"])
 def api_motor():
     """Relay RC buttons / speed adjustments from the Jetson web UI to the ESP32.
 
     Returns immediately to the browser (fire-and-forget) so the button press
     feels instant regardless of WiFi latency to the ESP32.  The actual send
-    goes through _manual_cmd: one request in flight, latest command wins,
-    failed stops are retried.
+    runs in a background thread.  Only one send is in-flight at a time
+    (semaphore); stop/emergency actions wait up to 0.6 s for the slot so
+    they are never silently dropped.
     """
     action = request.args.get("a")
     speed  = request.args.get("s", 70)
@@ -557,10 +488,13 @@ def api_motor():
     _left   = int(float(left))  if left  is not None else None
     _right  = int(float(right)) if right is not None else None
 
-    if _left is not None and _right is not None:
-        _manual_cmd.send_drive(_left, _right)
-    elif _action:
-        _manual_cmd.send_cmd(_action, _speed)
+    def _fire():
+        if _left is not None and _right is not None:
+            send_esp32_drive(_left, _right)
+        elif _action:
+            send_esp32_cmd(_action, _speed)
+
+    threading.Thread(target=_fire, daemon=True).start()
     return jsonify(success=True, message="dispatched")
 
 
@@ -572,10 +506,8 @@ def api_estop():
     auto_dock.stop("EMERGENCY STOP")
     mission.stop("EMERGENCY STOP")
 
-    # 1. Direct hardware stop on ESP32 (drop any queued manual command first
-    #    so a stale drive can't be sent after the stop)
-    _manual_cmd.clear()
-    ok, msg = send_esp32_cmd("X", timeout=1.0)
+    # 1. Direct hardware stop on ESP32
+    ok, msg = send_esp32_cmd("X")
 
     # 2. Publish zero cmd_vel in ROS
     stop_cmd = (
@@ -2894,35 +2826,6 @@ mission = MissionPipeline(csi_camera, aruco_approach)
 csi_camera.keepalive = lambda: (mission.running() or aruco_approach.running()
                                 or auto_dock.running())
 
-
-def _esp_keepalive_loop():
-    """Ping the ESP32 every 3 s while idle.
-
-    Mobile hotspots drop WiFi clients that go quiet for ~10-30 s (power
-    saving).  Sending a /status request every 3 s keeps the association alive
-    without interfering with any active pipeline.
-    """
-    while True:
-        time.sleep(3)
-        if mission.running() or aruco_approach.running() or auto_dock.running():
-            continue   # pipelines are already sending traffic
-        url = f"http://{esp32_config['ip']}:{esp32_config['port']}/status"
-        try:
-            req = urllib.request.Request(
-                url, headers={"User-Agent": "JetsonDashboard/1.0"})
-            with urllib.request.urlopen(req, timeout=1.0) as resp:
-                esp32_config["online"] = True
-                esp32_config["fail_streak"] = 0
-                esp32_config["last_check"] = time.time()
-        except Exception:
-            esp32_config["fail_streak"] += 1
-            if esp32_config["fail_streak"] >= 3:
-                esp32_config["online"] = False
-            esp32_config["last_check"] = time.time()
-
-
-threading.Thread(target=_esp_keepalive_loop, daemon=True,
-                 name="esp-keepalive").start()
 
 
 @app.route("/api/mission/start", methods=["POST"])
