@@ -269,6 +269,21 @@ def nuclear_cleanup():
         "rosbridge_websocket",
         "rosapi_node",
         "cmd_vel_to_esp32",
+        # Orphaned ros2 launch parents (they outlive their killed nodes)
+        "sllidar_c1_launch.py",
+        "rf2o_laser_odometry.launch.py",
+        "online_async_launch.py",
+        "localization_launch.py",
+        "navigation.launch.py",
+        "rosbridge_websocket_launch.xml",
+        # Dashboard-spawned ros2 CLI clients. They run in their own session, so
+        # killing the stack leaves them alive: an old `send_goal` keeps the
+        # mission thread "navigating", and an old `topic pub /initialpose` can
+        # fire into the fresh AMCL and put the robot on the wrong pose/heading.
+        "ros2 action send_goal",
+        "ros2 topic pub",
+        "ros2 topic echo",
+        "ros2 service call",
     ]
     for pattern in patterns:
         try:
@@ -973,6 +988,7 @@ def api_logs_debug():
 def nav2_start():
     order = ("rosbridge", "lidar", "transform", "odometry", "localization", "navigation", "bridge")
 
+    _stop_all_automation("Nav2 restarting")
     with lock:
         # Nuke ALL stale ROS nodes before starting to prevent duplicate node accumulation
         nuclear_cleanup()
@@ -988,9 +1004,10 @@ def nav2_start():
                     raise RuntimeError(f"{name} exited during startup")
                 threading.Event().wait(1.5)
 
+            restore_msg = _schedule_pose_restore()
             return jsonify(
                 success=True,
-                message="Autonomous navigation stack started successfully",
+                message="Autonomous navigation stack started successfully" + restore_msg,
                 processes=nav2_status(),
             )
         except Exception as exc:
@@ -999,15 +1016,125 @@ def nav2_start():
             return jsonify(success=False, error=str(exc)), 500
 
 
+# ---------------- Pose persistence across stack restarts ----------------
+# AMCL is configured with set_initial_pose: true at (0, 0, yaw 0). Every time
+# the stack is killed (Reset System / Stop Nav2) and started again, AMCL forgets
+# where the robot is and puts it back on the map origin facing +x. The first run
+# works because the robot really starts there; after a mission it does not, so
+# Nav2 plans from the wrong place/heading and the robot drives "backwards".
+# Fix: save the live AMCL pose before teardown and re-publish it after restart.
+
+LAST_POSE_FILE = MAP_DIR / ".last_pose.json"
+LAST_POSE_MAX_AGE_S = 30 * 60
+POSE_RESTORE_DELAY_S = 6.0   # let AMCL finish lifecycle activation first
+
+
+def _save_last_pose():
+    """Read /amcl_pose (if localization is up) and store it on disk."""
+    if not process_running("localization"):
+        return None
+    pose = mission._current_amcl_pose(timeout_s=4.0)
+    if pose is None:
+        return None
+    pose.update(map=get_active_map_name(), t=time.time())
+    try:
+        LAST_POSE_FILE.write_text(json.dumps(pose), encoding="utf-8")
+        _dlog("nav_debug", f"POSE SAVED before teardown  ({pose['x']:.2f}, {pose['y']:.2f})  yaw={pose['yaw']:.2f}")
+    except Exception as exc:
+        _dlog("nav_debug", f"POSE SAVE failed: {exc}")
+        return None
+    return pose
+
+
+def _schedule_pose_restore():
+    """After a nav2 start, re-publish the saved pose as /initialpose (once)."""
+    try:
+        pose = json.loads(LAST_POSE_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return ""
+    try:
+        LAST_POSE_FILE.unlink()   # one-shot: never re-apply an old pose later
+    except Exception:
+        pass
+    if pose.get("map") != get_active_map_name():
+        return ""
+    if time.time() - float(pose.get("t", 0)) > LAST_POSE_MAX_AGE_S:
+        return ""
+
+    x, y, yaw = float(pose["x"]), float(pose["y"]), float(pose["yaw"])
+
+    def _restore():
+        time.sleep(POSE_RESTORE_DELAY_S)
+        msg = {
+            "header": {"frame_id": "map"},
+            "pose": {
+                "pose": {
+                    "position": {"x": x, "y": y, "z": 0.0},
+                    "orientation": {"x": 0.0, "y": 0.0,
+                                    "z": math.sin(yaw / 2.0), "w": math.cos(yaw / 2.0)},
+                },
+                "covariance": [
+                    0.25, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.25, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                    0.0, 0.0, 0.0, 0.0, 0.0, 0.06,
+                ],
+            },
+        }
+        cmd = (f"source {ROS_SETUP} && "
+               f"ros2 topic pub --times 3 --rate 1 /initialpose "
+               f"geometry_msgs/msg/PoseWithCovarianceStamped {shlex.quote(json.dumps(msg))}")
+        try:
+            subprocess.run(["bash", "-lc", cmd], timeout=15, start_new_session=True,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _dlog("nav_debug", f"POSE RESTORED after restart  ({x:.2f}, {y:.2f})  yaw={yaw:.2f}")
+        except Exception as exc:
+            _dlog("nav_debug", f"POSE RESTORE failed: {exc}")
+
+    threading.Thread(target=_restore, daemon=True).start()
+    return f" — restoring last pose ({x:.2f}, {y:.2f}, yaw {yaw:.2f})"
+
+
+def _stop_all_automation(reason: str):
+    """Stop mission / auto-dock / approach threads and the motors.
+
+    Killing ROS alone leaves these Python threads alive in the dashboard: they
+    keep driving the ESP32 directly and wake up mid-step once the stack is
+    back, which is what made the robot misbehave after a reset."""
+    for job in (mission, auto_dock, aruco_approach):
+        try:
+            if job.running():
+                job.stop(reason)
+        except Exception as exc:
+            _dlog("nav_debug", f"stop {type(job).__name__} failed: {exc}")
+    with mission.lock:
+        mission._flipped_legs = set()
+    send_esp32_cmd("S")
+    send_esp32_drive(0, 0)
+
+
+def _clear_process_table():
+    for name in list(processes.keys()):
+        processes.pop(name, None)
+        handle = log_handles.pop(name, None)
+        if handle:
+            try:
+                handle.close()
+            except Exception:
+                pass
+
+
 @app.route("/api/nav2/stop", methods=["POST"])
 def nav2_stop():
+    _stop_all_automation("Nav2 stopped")
     with lock:
+        _save_last_pose()
         for name in ("bridge", "navigation", "localization"):
             stop_process(name)
         nuclear_cleanup()
-        for name in list(processes.keys()):
-            processes.pop(name, None)
-            log_handles.pop(name, None)
+        _clear_process_table()
 
         return jsonify(
             success=True,
@@ -1018,14 +1145,17 @@ def nav2_stop():
 
 @app.route("/api/cleanup", methods=["POST"])
 def api_cleanup():
-    """Hard-reset: kill ALL ROS processes, clear SHM, reset process table.
-    Use this from the dashboard when duplicate nodes have accumulated."""
+    """Hard-reset: stop automation + motors, save the robot pose, kill ALL ROS
+    processes, clear SHM, reset process table."""
+    _stop_all_automation("System reset")
     with lock:
+        pose = _save_last_pose()
         nuclear_cleanup()
-        for name in list(processes.keys()):
-            processes.pop(name, None)
-            log_handles.pop(name, None)
-    return jsonify(success=True, message="All ROS processes killed and Fast DDS SHM cleared")
+        _clear_process_table()
+    msg = "All ROS processes killed and Fast DDS SHM cleared"
+    if pose:
+        msg += f". Robot pose ({pose['x']:.2f}, {pose['y']:.2f}) saved and will be restored on next Nav2 start"
+    return jsonify(success=True, message=msg)
 
 
 @app.route("/api/navigate", methods=["POST"])

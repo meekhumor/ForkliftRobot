@@ -1492,7 +1492,7 @@
 
     document.getElementById("startNav2")?.addEventListener("click", async () => {
         const res = await apiPost("/api/nav2/start");
-        if (res) alert("Autonomous Nav2 stack & ESP32 velocity bridge started.");
+        if (res) alert(res.message || "Autonomous Nav2 stack & ESP32 velocity bridge started.");
     });
 
     document.getElementById("stopNav2")?.addEventListener("click", async () => {
@@ -1501,9 +1501,9 @@
     });
 
     document.getElementById("resetSystemBtn")?.addEventListener("click", async () => {
-        if (!confirm("Stop all ROS nodes, kill duplicate processes, and clear DDS shared memory?")) return;
+        if (!confirm("Stop any running mission/auto-dock, stop the motors, kill all ROS nodes and clear DDS shared memory?")) return;
         const res = await apiPost("/api/cleanup");
-        if (res) alert("System reset complete: all stale nodes killed and Fast DDS SHM cleared.");
+        if (res) alert("System reset complete: " + (res.message || "all stale nodes killed and Fast DDS SHM cleared."));
     });
 
     // Initial pose (2D Pose Estimate) dispatch
