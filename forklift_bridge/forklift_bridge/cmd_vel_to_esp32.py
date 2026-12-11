@@ -78,7 +78,7 @@ class CmdVelToESP32(Node):
         self.timer = self.create_timer(timer_period, self.control_loop)
 
     def sync_esp32_ip(self):
-        """Check if user updated ESP32 IP or calibration flags in dashboard web UI."""
+        """Check if user updated ESP32 IP in dashboard web UI."""
         try:
             r = requests.get("http://127.0.0.1:8000/api/config", timeout=0.25)
             if r.status_code == 200:
@@ -89,14 +89,6 @@ class CmdVelToESP32(Node):
                     self.drive_endpoint = f"http://{self.esp32_ip}:{self.esp32_port}/drive"
                     self.cmd_endpoint = f"http://{self.esp32_ip}:{self.esp32_port}/cmd"
                     self.get_logger().info(f"Updated ESP32 IP from dashboard -> {self.drive_endpoint}")
-        except Exception:
-            pass
-        try:
-            rc = requests.get("http://127.0.0.1:8000/api/calibration", timeout=0.25)
-            if rc.status_code == 200:
-                cal = rc.json()
-                self.nav_vx_flip = bool(cal.get("nav_vx_flip", True))
-                self.nav_wz_flip = bool(cal.get("nav_wz_flip", True))
         except Exception:
             pass
 
