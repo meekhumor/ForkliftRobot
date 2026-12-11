@@ -57,8 +57,8 @@ class CmdVelToESP32(Node):
         self.http_pending = False
         self.last_config_check = 0.0
         # Flip flags: read from dashboard calibration; default True matches physical robot wiring
-        self.nav_vx_flip = True
-        self.nav_wz_flip = True
+        self.nav_vx_flip = False
+        self.nav_wz_flip = False
 
         self.cmd_sub = self.create_subscription(
             Twist,
@@ -144,9 +144,6 @@ class CmdVelToESP32(Node):
             vx = 0.0
             wz = 0.0
         else:
-            # Apply flip flags from calibration settings (configurable via dashboard).
-            # Both default True: the robot's physical forward (fork) is 180° opposite
-            # to its URDF base_link +X direction, so both axes need negation.
             vx = -self.target_vx if self.nav_vx_flip else self.target_vx
             wz = -self.target_wz if self.nav_wz_flip else self.target_wz
 

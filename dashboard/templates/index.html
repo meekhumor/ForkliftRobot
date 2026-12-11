@@ -413,7 +413,7 @@
         <button id="autoDockStopBtn"  class="button" style="padding:7px 20px;font-size:13px;background:#7f1d1d;color:#fecaca;" disabled>■ Stop</button>
 
         <label class="nav-flip-toggle" style="margin-left:12px;"
-               title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before navigation starts.">
+               title="Emergency override: flips AMCL heading 180° before navigation. Should be OFF with the corrected lidar TF. Only enable if the robot navigates backward.">
           <input type="checkbox" id="autoDockFlipToggle">
           <span class="nav-flip-switch"></span>
           <span>Flip heading</span>
@@ -539,7 +539,7 @@
             <input id="mSrcEarlyCm" type="number" min="20" max="400" step="10" value="30"
                    style="width:72px;padding:5px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:13px;">
           </div>
-          <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
+          <label class="nav-flip-toggle" title="Emergency override — should be OFF with the corrected lidar TF. Only enable if this navigation leg runs backward.">
             <input type="checkbox" class="nav-flip" data-leg="source">
             <span class="nav-flip-switch"></span>
             <span>Flip map heading 180° before this leg</span>
@@ -571,7 +571,7 @@
             <input id="mDstEarlyCm" type="number" min="20" max="400" step="10" value="30"
                    style="width:72px;padding:5px 8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:inherit;font-size:13px;">
           </div>
-          <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
+          <label class="nav-flip-toggle" title="Emergency override — should be OFF with the corrected lidar TF. Only enable if this navigation leg runs backward.">
             <input type="checkbox" class="nav-flip" data-leg="dest">
             <span class="nav-flip-switch"></span>
             <span>Flip map heading 180° before this leg</span>
@@ -746,12 +746,12 @@
 
           <!-- navigation heading sync (shared with Mission Control) -->
           <div style="display:flex;gap:16px;flex-wrap:wrap;">
-            <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
+            <label class="nav-flip-toggle" title="Emergency override — should be OFF with the corrected lidar TF. Only enable if this leg runs backward.">
             <input type="checkbox" class="nav-flip" data-leg="source">
             <span class="nav-flip-switch"></span>
             <span>Flip heading → Source</span>
           </label>
-            <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
+            <label class="nav-flip-toggle" title="Emergency override — should be OFF with the corrected lidar TF. Only enable if this leg runs backward.">
             <input type="checkbox" class="nav-flip" data-leg="dest">
             <span class="nav-flip-switch"></span>
             <span>Flip heading → Dest</span>
@@ -1021,7 +1021,7 @@
                 <li>Point the robot's fork toward a known direction (e.g. North).</li>
                 <li>On the map, set initial pose with arrow pointing that same direction.</li>
                 <li>Click Refresh — compass should show <strong style="color:#e2e8f0;">N</strong>.</li>
-                <li>If compass shows opposite → heading is 180° off → use Flip Heading or re-set pose.</li>
+                <li>If compass shows opposite → heading is 180° off → re-set the initial pose (drag arrow toward the fork, not the back).</li>
               </ol>
               <div id="calHeadingSyncStatus" style="margin-top:8px;font-size:12px;font-weight:600;"></div>
             </div>
@@ -1087,17 +1087,17 @@
             <h3 style="font-size:13px;font-weight:700;margin-bottom:4px;color:#e2e8f0;">Nav2 Velocity Bridge</h3>
             <p style="font-size:12px;color:#64748b;margin-bottom:14px;">
               Controls how <code>cmd_vel</code> is converted to motor PWM.<br>
-              Change these if physical motion is inverted during Nav2 navigation.
+              <strong style="color:#fbbf24;">Both should be OFF</strong> after the lidar TF fix (yaw=0). Only enable if navigation runs inverted.
             </p>
             <label style="display:flex;align-items:center;gap:10px;margin-bottom:10px;cursor:pointer;font-size:13px;">
               <input type="checkbox" id="calVxFlip" style="width:15px;height:15px;">
               Negate linear.x
-              <span style="font-size:11px;color:#64748b;">(fork = &#x2212;X in URDF)</span>
+              <span style="font-size:11px;color:#64748b;">(emergency: if robot drives backward during nav)</span>
             </label>
             <label style="display:flex;align-items:center;gap:10px;margin-bottom:20px;cursor:pointer;font-size:13px;">
               <input type="checkbox" id="calWzFlip" style="width:15px;height:15px;">
               Negate angular.z
-              <span style="font-size:11px;color:#64748b;">(left/right turn fix)</span>
+              <span style="font-size:11px;color:#64748b;">(emergency: if left/right turns are reversed)</span>
             </label>
             <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
               <button id="calSaveBtn"  class="button" style="background:#2563eb;color:white;padding:6px 18px;">Save &amp; Apply</button>
