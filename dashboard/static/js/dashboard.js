@@ -2722,7 +2722,12 @@
       const r = await fetch('/api/voice/mission', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ source_id: _parsed.source_id, dest_id: _parsed.dest_id }),
+        body: JSON.stringify({
+          source_id:   _parsed.source_id,
+          dest_id:     _parsed.dest_id,
+          stop_cm:     parseFloat(document.getElementById('voiceStopCm')?.value) || 11,
+          drive_speed: parseInt(document.getElementById('voiceDriveSpeed')?.value) || 90,
+        }),
       });
       const d = await r.json();
       if (d.success) {

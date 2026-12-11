@@ -744,6 +744,20 @@
             </label>
           </div>
 
+          <!-- approach tuning: stop distance + approach speed -->
+          <div style="display:flex;gap:14px;align-items:flex-end;flex-wrap:wrap;">
+            <label style="font-size:11px;color:#64748b;">Stop dist (cm)
+              <input id="voiceStopCm" type="number" min="5" max="100" step="1" value="11"
+                     style="display:block;width:80px;margin-top:4px;padding:7px 8px;background:#0f172a;border:1px solid #1e293b;border-radius:6px;color:#cbd5e1;font-size:13px;">
+            </label>
+            <label style="flex:1;min-width:180px;font-size:11px;color:#64748b;">Approach speed (PWM):
+              <strong id="voiceDriveSpeedValue" style="color:#cbd5e1;">90</strong>
+              <input class="speed-slider" id="voiceDriveSpeed" type="range" min="40" max="150" value="90"
+                     oninput="document.getElementById('voiceDriveSpeedValue').textContent = this.value"
+                     style="display:block;width:100%;margin-top:6px;">
+            </label>
+          </div>
+
           <!-- navigation heading sync (shared with Mission Control) -->
           <div style="display:flex;gap:16px;flex-wrap:wrap;">
             <label class="nav-flip-toggle" title="Use when the robot moves forward in reality but backward on the map. Flips the robot's map heading 180° right before this leg starts.">
