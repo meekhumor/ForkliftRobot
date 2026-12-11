@@ -598,7 +598,9 @@
 
                 ctx.save();
                 ctx.translate(rx, ry);
-                ctx.rotate(-yaw); // Local +X (forks + heading line) = ROS base_link +X = robot's real front
+                // base_link +X = physical back (lidar TF=π convention).
+                // Rotate by (-yaw + π) so the drawn forks point toward physical fork (AMCL -X).
+                ctx.rotate(-yaw + Math.PI);
 
                 // Robot body (green chassis)
                 ctx.fillStyle = "#10b981";
@@ -607,12 +609,12 @@
                 ctx.fillRect(-12, -8, 24, 16);
                 ctx.strokeRect(-12, -8, 24, 16);
 
-                // Front forks (orange tines pointing in +X heading direction)
+                // Fork tines at +X end (now pointing toward physical fork direction)
                 ctx.fillStyle = "#f59e0b";
                 ctx.fillRect(12, -7, 9, 3);
                 ctx.fillRect(12, 4, 9, 3);
 
-                // Heading orientation line
+                // Heading line (points toward physical fork direction)
                 ctx.strokeStyle = "#38bdf8";
                 ctx.lineWidth = 2.5;
                 ctx.beginPath();
@@ -1514,10 +1516,14 @@
             initialPoseStatus.style.background = "#854d0e";
         }
 
+        // base_link +X = physical back (lidar TF=π), so AMCL needs yaw flipped 180°
+        // relative to the user-visible fork direction they dragged or typed.
+        const amclYaw = yaw + Math.PI;
+
         // 1. Publish directly via ROSLIB if connected
         try {
-            const qz = Math.sin(yaw / 2.0);
-            const qw = Math.cos(yaw / 2.0);
+            const qz = Math.sin(amclYaw / 2.0);
+            const qw = Math.cos(amclYaw / 2.0);
             const initialPoseTopic = new ROSLIB.Topic({
                 ros: ros,
                 name: "/initialpose",
@@ -1547,7 +1553,7 @@
 
         // 2. Also publish via backend REST API fallback
         try {
-            const res = await apiPost("/api/initialpose", { x, y, yaw });
+            const res = await apiPost("/api/initialpose", { x, y, yaw: amclYaw });
             if (res && res.success) {
                 if (initialPoseStatus) {
                     initialPoseStatus.textContent = `POSE: (${x.toFixed(2)}, ${y.toFixed(2)})`;
@@ -3025,8 +3031,10 @@
         document.getElementById('calPoseYaw').textContent     = d.yaw.toFixed(4) + ' rad';
         document.getElementById('calPoseYawDeg').textContent  = d.yaw_deg + '°';
         document.getElementById('calPoseCompass').textContent = d.compass;
-        document.getElementById('calCompassDeg').textContent  = d.yaw_deg + '°';
-        drawCompass(d.yaw);
+        // Show fork direction: AMCL yaw points toward physical back, fork is 180° opposite
+        const forkYawDeg = ((d.yaw_deg + 180) % 360 + 360) % 360;
+        document.getElementById('calCompassDeg').textContent  = forkYawDeg.toFixed(1) + '°';
+        drawCompass(d.yaw + Math.PI);
         const sync = document.getElementById('calHeadingSyncStatus');
         sync.textContent = `Heading: ${d.yaw_deg}° (${d.compass}).  If this matches your fork direction → heading sync OK ✓`;
         sync.style.color = '#6ee7b7';

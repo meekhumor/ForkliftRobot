@@ -57,8 +57,8 @@ class CmdVelToESP32(Node):
         self.http_pending = False
         self.last_config_check = 0.0
         # Flip flags: read from dashboard calibration; default True matches physical robot wiring
-        self.nav_vx_flip = False
-        self.nav_wz_flip = False
+        self.nav_vx_flip = True
+        self.nav_wz_flip = True
 
         self.cmd_sub = self.create_subscription(
             Twist,
